@@ -7,6 +7,7 @@ namespace OutlandersMultiplayer.Core.Relay;
 public sealed class JoinCode
 {
     private const string Prefix = "OMP1:";
+    private const string TokenAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
     public string RelayHost { get; set; } = string.Empty;
     public int RelayPort { get; set; }
@@ -153,9 +154,8 @@ public sealed class JoinCode
         return parts.ToArray();
     }
 
-    private static string ToBase32(byte[] bytes)
+    internal static string ToBase32(ReadOnlySpan<byte> bytes)
     {
-        const string alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
         var output = new StringBuilder();
         var buffer = 0;
         var bitsLeft = 0;
@@ -165,16 +165,40 @@ public sealed class JoinCode
             bitsLeft += 8;
             while (bitsLeft >= 5)
             {
-                output.Append(alphabet[(buffer >> (bitsLeft - 5)) & 31]);
+                output.Append(TokenAlphabet[(buffer >> (bitsLeft - 5)) & 31]);
                 bitsLeft -= 5;
             }
         }
 
         if (bitsLeft > 0)
         {
-            output.Append(alphabet[(buffer << (5 - bitsLeft)) & 31]);
+            output.Append(TokenAlphabet[(buffer << (5 - bitsLeft)) & 31]);
         }
 
         return output.ToString();
+    }
+
+    internal static bool TryFromBase32(ReadOnlySpan<char> token, Span<byte> bytes)
+    {
+        if (token.Length != (bytes.Length * 8 + 4) / 5) return false;
+
+        var buffer = 0;
+        var bitsLeft = 0;
+        var offset = 0;
+        foreach (var character in token)
+        {
+            var digit = TokenAlphabet.IndexOf(character);
+            if (digit < 0) return false;
+
+            buffer = (buffer << 5) | digit;
+            bitsLeft += 5;
+            if (bitsLeft >= 8)
+            {
+                bitsLeft -= 8;
+                bytes[offset++] = (byte)(buffer >> bitsLeft);
+            }
+        }
+
+        return (buffer & ((1 << bitsLeft) - 1)) == 0;
     }
 }

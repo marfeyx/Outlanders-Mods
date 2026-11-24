@@ -1,15 +1,25 @@
 param(
-    [string]$Configuration = "Release"
+    [string]$Configuration = "Release",
+    [string]$MelonLoaderPath
 )
 
 $ErrorActionPreference = "Stop"
 $root = Resolve-Path (Join-Path $PSScriptRoot "..")
-$env:DOTNET_CLI_HOME = Join-Path $root ".dotnet-home"
+if (!$env:DOTNET_CLI_HOME) { $env:DOTNET_CLI_HOME = Join-Path $root ".dotnet-home" }
 
-& (Join-Path $PSScriptRoot "Bootstrap-MelonLoader.ps1")
+$modBuildOptions = @()
+if ($MelonLoaderPath) {
+    $modBuildOptions += "/p:MelonLoaderPath=$MelonLoaderPath"
+}
+else {
+    & (Join-Path $PSScriptRoot "Bootstrap-MelonLoader.ps1")
+}
 
-dotnet build (Join-Path $root "OutlandersMultiplayer.Mod\OutlandersMultiplayer.Mod.csproj") -c $Configuration
+dotnet build (Join-Path $root "OutlandersMultiplayer.Mod\OutlandersMultiplayer.Mod.csproj") -c $Configuration @modBuildOptions
+if ($LASTEXITCODE -ne 0) { throw "Multiplayer mod build failed." }
+
 dotnet build (Join-Path $root "OutlandersMultiplayer.RelayServer\OutlandersMultiplayer.RelayServer.csproj") -c $Configuration
+if ($LASTEXITCODE -ne 0) { throw "Relay server build failed." }
 
 $output = Join-Path $root ".msbuild-bin\OutlandersMultiplayer.Mod\$Configuration\net6.0"
 $packageMods = Join-Path $root "artifacts\OutlandersMultiplayer\Mods"
@@ -24,7 +34,7 @@ $files = @(
 )
 
 foreach ($file in $files) {
-    Copy-Item -LiteralPath (Join-Path $output $file) -Destination (Join-Path $packageMods $file) -Force
+    Copy-Item -LiteralPath (Join-Path $output $file) -Destination $packageMods -Force
 }
 
 $relayOutput = Join-Path $root ".msbuild-bin\OutlandersMultiplayer.RelayServer\$Configuration\net8.0"

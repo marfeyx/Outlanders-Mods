@@ -11,7 +11,16 @@ if (-not (Test-Path (Join-Path $GamePath "Outlanders.exe"))) {
     throw "Outlanders.exe was not found in '$GamePath'."
 }
 
-& (Join-Path $PSScriptRoot "Build-Package.ps1") -Configuration $Configuration
+if (Get-Process Outlanders -ErrorAction SilentlyContinue) {
+    throw "Close Outlanders before updating its multiplayer mod."
+}
+
+$buildOptions = @{ Configuration = $Configuration }
+$installedMelonLoader = Join-Path $GamePath "MelonLoader\net6"
+if ((Test-Path (Join-Path $installedMelonLoader "MelonLoader.dll")) -and (Test-Path (Join-Path $installedMelonLoader "0Harmony.dll")) -and (Test-Path (Join-Path $GamePath "version.dll"))) {
+    $buildOptions.MelonLoaderPath = (Resolve-Path -LiteralPath $installedMelonLoader).Path
+}
+& (Join-Path $PSScriptRoot "Build-Package.ps1") @buildOptions
 
 if (-not (Test-Path (Join-Path $GamePath "MelonLoader"))) {
     Copy-Item -LiteralPath (Join-Path $melonSource "MelonLoader") -Destination (Join-Path $GamePath "MelonLoader") -Recurse -Force

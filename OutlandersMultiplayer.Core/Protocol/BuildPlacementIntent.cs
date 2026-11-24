@@ -11,6 +11,7 @@ public sealed class BuildPlacementIntent
 {
     public const string CommandType = "outlanders.build.place";
     public const int BuildingPrefabCategory = 3;
+    public const int PlantPrefabCategory = 9;
 
     [DataMember(Order = 1)]
     public int Category { get; set; }
@@ -55,12 +56,13 @@ public sealed class BuildPlacementIntent
 
     public void Validate()
     {
-        if (Category != BuildingPrefabCategory)
+        if (Category != BuildingPrefabCategory && Category != PlantPrefabCategory)
         {
-            throw new InvalidDataException($"Only building prefab category {BuildingPrefabCategory} is supported.");
+            throw new InvalidDataException("Only building and plant placement are supported.");
         }
 
-        if (Key <= 0) throw new InvalidDataException("Building key must be positive.");
+        if (Key < 0 || (Category == BuildingPrefabCategory && Key == 0))
+            throw new InvalidDataException("The placement prefab key is invalid.");
         ValidateFinite(PositionX, nameof(PositionX));
         ValidateFinite(PositionY, nameof(PositionY));
         ValidateFinite(Rotation, nameof(Rotation));
@@ -75,6 +77,8 @@ public sealed class BuildPlacementIntent
         {
             throw new InvalidDataException("Build footprint is invalid.");
         }
+        if (Math.Abs(Rotation) > 3600)
+            throw new InvalidDataException("Build rotation is invalid.");
     }
 
     private static void ValidateFinite(float value, string name)

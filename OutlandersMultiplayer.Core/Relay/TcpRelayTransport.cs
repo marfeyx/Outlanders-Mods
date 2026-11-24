@@ -14,7 +14,7 @@ using OutlandersMultiplayer.Core.Protocol;
 
 namespace OutlandersMultiplayer.Core.Relay;
 
-public sealed class TcpRelayTransport : IDisposable
+public sealed class TcpRelayTransport : IRelayTransport
 {
     public static readonly TimeSpan DefaultConnectTimeout = TimeSpan.FromSeconds(10);
 

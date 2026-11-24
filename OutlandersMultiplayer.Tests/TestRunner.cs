@@ -58,7 +58,9 @@ public static class TestRunner
             ("relay frames tolerate fragmented reads", RelayFramesTolerateFragmentedReads),
             ("relay frames reject truncated bodies", RelayFramesRejectTruncatedBodies),
             ("join code contains relay room and secret", JoinCodeRoundTrips),
-            ("join code escapes delimiters and backslashes", JoinCodeSpecialCharactersRoundTrip)
+            ("join code escapes delimiters and backslashes", JoinCodeSpecialCharactersRoundTrip),
+            ("Steam world code round-trips a full session key", SteamInviteRoundTrips),
+            ("Steam world code rejects malformed payloads", SteamInviteRejectsMalformedCode)
         };
 
         var failed = 0;
@@ -1053,6 +1055,25 @@ public static class TestRunner
         Assert(decoded.RelayPort == 17668, "relay port mismatch");
         Assert(decoded.RoomCode == "ROOM123", "room code mismatch");
         Assert(decoded.SessionKey == "SECRET456", "session key mismatch");
+    }
+
+    private static void SteamInviteRoundTrips()
+    {
+        const ulong steamId = 0x01100001_FFFFFFFEUL;
+        var key = JoinCode.CreateSessionKey();
+        var code = SteamInviteCode.Encode(steamId, key);
+        Assert(SteamInviteCode.TryDecode($" {code.ToLowerInvariant()} ", out var decoded), "formatted invite should decode");
+        Assert(decoded.SteamId == steamId, "world code should restore the exact Steam account ID");
+        Assert(decoded.SessionKey == key, "world code should preserve every byte of the session key");
+    }
+
+    private static void SteamInviteRejectsMalformedCode()
+    {
+        var valid = SteamInviteCode.Encode(0x01100001_FFFFFFFEUL, JoinCode.CreateSessionKey());
+        Assert(!SteamInviteCode.TryDecode(valid.Substring(0, valid.Length - 1), out _), "truncated invite should be rejected");
+        Assert(!SteamInviteCode.TryDecode(valid.Substring(0, valid.Length - 1) + "O", out _), "invalid alphabet should be rejected");
+        Assert(!SteamInviteCode.TryDecode(valid.Substring(0, valid.Length - 1) + "9", out _), "noncanonical trailing bits should be rejected");
+        Assert(!SteamInviteCode.TryDecode("OW2-AAAAA-AAAAA-AAAAA-AAAAA-AAAAAA", out _), "zero Steam account should be rejected");
     }
 
     private static RuntimeCompatibility CompatibleRuntime()

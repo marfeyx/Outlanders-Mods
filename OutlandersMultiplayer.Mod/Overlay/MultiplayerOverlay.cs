@@ -1,293 +1,172 @@
 using System;
-using OutlandersMultiplayer.Core.Protocol;
-using OutlandersMultiplayer.Core.Relay;
 
 namespace OutlandersMultiplayer.Mod.Overlay;
 
-public sealed class MultiplayerOverlay
+internal sealed class MultiplayerOverlay
 {
+    private static readonly GuiTint Panel = new(0.10f, 0.16f, 0.15f, 0.98f);
+    private static readonly GuiTint Edge = new(0.25f, 0.36f, 0.31f);
+    private static readonly GuiTint Surface = new(0.15f, 0.23f, 0.20f);
+    private static readonly GuiTint Paper = new(0.98f, 0.95f, 0.86f);
+    private static readonly GuiTint Muted = new(0.75f, 0.81f, 0.73f);
+    private static readonly GuiTint Accent = new(0.92f, 0.79f, 0.45f);
+    private static readonly GuiTint Ink = new(0.13f, 0.18f, 0.13f);
+    private static readonly GuiTint Alert = new(1f, 0.72f, 0.63f);
+
     private readonly MultiplayerController _controller;
-    private bool _visible = true;
-    private string _host = "127.0.0.1";
-    private string _port = ProtocolConstants.DefaultPort.ToString();
-    private string _relayHost = "127.0.0.1";
-    private string _relayPort = (ProtocolConstants.DefaultPort + 1).ToString();
-    private string _roomCode = "OUTLANDERS";
-    private string _sessionKey = string.Empty;
+    private ReflectionGui? _gui;
+    private object _title = null!;
+    private object _label = null!;
+    private object _muted = null!;
+    private object _error = null!;
+    private object _button = null!;
+    private object _primary = null!;
+    private object _codeStyle = null!;
+    private object _field = null!;
+    private object _disabled = null!;
+    private bool _visible;
+    private bool _copied;
     private string _joinCode = string.Empty;
-    private string _playerName = Environment.UserName;
-    private bool _showAdvanced;
-    private readonly ReflectionGui _gui = new();
 
     public MultiplayerOverlay(MultiplayerController controller)
     {
         _controller = controller;
     }
 
+    public bool IsOpen => _visible;
+
     public void Draw()
     {
+        if (_gui == null) InitializeStyles();
+        var gui = _gui!;
+        var width = Math.Min(408f, gui.Width - 32f);
+        var left = gui.Width - width - 16f;
+        const float top = 16f;
+
+        if (gui.KeyDown("F8"))
+        {
+            _visible = !_visible;
+            if (!_visible) gui.ClearFocus();
+        }
         if (!_visible)
         {
-            _gui.SetBackgroundColor(0.22f, 0.32f, 0.26f);
-            _gui.SetContentColor(0.96f, 0.93f, 0.84f);
-            if (_gui.Button(22, 22, 132, 34, "Multiplayer"))
-            {
-                _visible = true;
-            }
-
-            _gui.ResetColors();
+            var launcher = new GuiRect(gui.Width - 164, top, 148, 38);
+            if (DrawButton(launcher, "Multiplayer")) _visible = true;
+            gui.ConsumePointer(launcher);
             return;
         }
 
-        DrawPanel();
-        _gui.ResetColors();
-    }
+        var state = _controller.State;
+        var active = _controller.HasSession;
+        var code = _controller.WorldCode;
+        var inWorld = _controller.IsWorldGuest || code.Length > 0;
+        var error = state.LastError.Length > 0 ? state.LastError : state.Notice;
+        var hasError = error.Length > 0;
+        var height = active ? (code.Length > 0 ? 250 : 198) : (hasError ? 370 : 317);
+        var panel = new GuiRect(left, top, width, height);
+        var x = left + 20;
+        var inner = width - 40;
 
-    private void DrawPanel()
-    {
-        const float x = 24f;
-        const float y0 = 24f;
-        const float width = 468f;
-        const float pad = 14f;
-        var requiredAction = _controller.State.RequiredAction;
-        var actionHeight = string.IsNullOrWhiteSpace(requiredAction) ? 0f : 62f;
-        var panelHeight = (_showAdvanced ? 694f : 466f) + actionHeight;
-        var formHeight = _showAdvanced ? 434f : 208f;
-        var y = y0;
-
-        DrawBox(x, y, width, panelHeight, 0.13f, 0.15f, 0.13f, " ");
-        DrawBox(x + 4, y + 4, width - 8, panelHeight - 8, 0.29f, 0.31f, 0.25f, " ");
-        DrawBox(x + 10, y + 10, width - 20, 62, 0.18f, 0.24f, 0.19f, " ");
-
-        DrawLabel(x + 24, y + 18, 250, 24, "Outlanders Multiplayer", 0.98f, 0.95f, 0.84f);
-        DrawLabel(x + 24, y + 42, 350, 20, "Host online, copy one code, and send it to your friend.", 0.76f, 0.81f, 0.68f);
-        if (DrawButton(x + width - 78, y + 22, 48, 28, "Hide", 0.27f, 0.24f, 0.21f))
+        gui.Fill(new GuiRect(left + 2, top + 4, width, height), new GuiTint(0, 0, 0, 0.30f));
+        gui.Fill(panel, Edge);
+        gui.Fill(new GuiRect(left + 1, top + 1, width - 2, height - 2), Panel);
+        gui.Fill(new GuiRect(left + 1, top + 1, width - 2, 3), Accent);
+        gui.Label(new GuiRect(x, top + 16, inner - 80, 40), "Multiplayer", _title);
+        if (DrawButton(new GuiRect(left + width - 79, top + 19, 59, 32), "Close") || gui.KeyDown("Escape"))
         {
             _visible = false;
+            gui.ClearFocus();
         }
 
-        y += 86;
-        DrawStatusStrip(x + pad, y, width - pad * 2);
-        y += 52;
-
-        DrawHostingSaveStrip(x + pad, y, width - pad * 2);
-        y += 68;
-
-        if (actionHeight > 0)
+        if (!active)
         {
-            DrawBox(x + pad, y, width - pad * 2, 50, 0.24f, 0.31f, 0.22f, " ");
-            DrawLabel(x + pad + 12, y + 5, width - 52, 18, "Host world ready", 0.92f, 0.91f, 0.76f);
-            DrawLabel(x + pad + 12, y + 25, width - 52, 18, requiredAction, 0.82f, 0.86f, 0.72f);
-            y += actionHeight;
-        }
-
-        DrawBox(x + pad, y, width - pad * 2, formHeight, 0.21f, 0.23f, 0.19f, " ");
-        y += 14;
-        DrawField(x + 36, y, "Player", ref _playerName, 32);
-        y += 34;
-        DrawField(x + 36, y, "Join Code", ref _joinCode, 512);
-        y += 42;
-
-        if (DrawButton(x + 36, y, 126, 34, "Host Online", 0.40f, 0.54f, 0.36f))
-        {
-            HostOnline();
-        }
-
-        if (DrawButton(x + 170, y, 126, 34, "Join Code", 0.34f, 0.42f, 0.52f))
-        {
-            JoinOnline();
-        }
-
-        if (DrawButton(x + 304, y, 92, 34, "Copy Code", 0.35f, 0.38f, 0.30f))
-        {
-            _gui.SetClipboard(_joinCode);
-        }
-
-        y += 44;
-        if (DrawButton(x + 36, y, 126, 30, _showAdvanced ? "Hide Advanced" : "Advanced", 0.26f, 0.29f, 0.24f))
-        {
-            _showAdvanced = !_showAdvanced;
-        }
-
-        if (DrawButton(x + 304, y, 92, 30, "Disconnect", 0.39f, 0.29f, 0.24f))
-        {
-            _controller.Disconnect();
-        }
-
-        y += 42;
-        if (_showAdvanced)
-        {
-            DrawField(x + 36, y, "Relay Host", ref _relayHost, 128);
-            y += 34;
-            DrawField(x + 36, y, "Relay Port", ref _relayPort, 8);
-            y += 34;
-            DrawField(x + 36, y, "Direct IP", ref _host, 128);
-            y += 34;
-            DrawField(x + 36, y, "Direct Port", ref _port, 8);
-            y += 38;
-            DrawField(x + 36, y, "Direct Key", ref _sessionKey, ProtocolConstants.MaxSessionKeyBytes);
-            y += 34;
-
-            if (DrawButton(x + 36, y, 126, 30, "New Key", 0.30f, 0.38f, 0.31f))
+            _copied = false;
+            gui.Label(new GuiRect(x, top + 57, inner, 44),
+                _controller.CanHostWorld ? "Share the sandbox you’re playing." : "Open a sandbox before hosting.", _muted);
+            if (DrawButton(new GuiRect(x, top + 105, inner, 43), "Host World", primary: true, enabled: _controller.CanHostWorld))
             {
-                GenerateDirectSessionKey();
+                _controller.HostWorld();
             }
 
-            if (DrawButton(x + 170, y, 126, 30, "Copy Key", 0.35f, 0.38f, 0.30f))
+            gui.Fill(new GuiRect(x, top + 166, inner, 1), Edge);
+            gui.Label(new GuiRect(x, top + 177, inner, 22), "Friend’s world code", _label);
+            var field = new GuiRect(x, top + 206, inner - 77, 40);
+            gui.Fill(field, Surface);
+            _joinCode = gui.EditCode(field, _joinCode, _field, _muted);
+            if (DrawButton(new GuiRect(x + inner - 69, top + 206, 69, 40), "Paste"))
             {
-                EnsureDirectSessionKey();
-                _gui.SetClipboard(_sessionKey);
+                var clipboard = gui.Clipboard.Trim();
+                _joinCode = clipboard.Length > 64 ? clipboard[..64] : clipboard;
             }
 
-            y += 40;
-
-            if (DrawButton(x + 36, y, 126, 30, "Host Direct", 0.32f, 0.42f, 0.32f))
+            var canJoin = !string.IsNullOrWhiteSpace(_joinCode);
+            if (DrawButton(new GuiRect(x, top + 255, inner, 43), "Join World", enabled: canJoin)
+                || (canJoin && gui.KeyDown("Return", requireTextFocus: true)))
             {
-                EnsureDirectSessionKey();
-                _controller.Host(ParsePort(), _sessionKey);
+                _controller.JoinWorld(_joinCode);
             }
-
-            if (DrawButton(x + 170, y, 126, 30, "Join Direct", 0.30f, 0.36f, 0.46f))
+        }
+        else if (code.Length > 0)
+        {
+            gui.Label(new GuiRect(x, top + 59, inner, 22), "World code", _label);
+            var codeRect = new GuiRect(x, top + 86, inner - 105, 42);
+            gui.Fill(codeRect, Surface);
+            gui.Label(codeRect, code, _codeStyle);
+            if (DrawButton(new GuiRect(x + inner - 97, top + 86, 97, 42), _copied ? "Copied" : "Copy Code", primary: true))
             {
-                _controller.Join(_host, ParsePort(), _sessionKey, _playerName);
+                gui.Clipboard = code;
+                _copied = true;
             }
         }
 
-        y = y0 + panelHeight - 34;
-        var players = _controller.State.Players;
-        if (players.Count > 0)
+        var status = hasError ? error : active ? state.StatusText : string.Empty;
+        if (status.Length > 0)
         {
-            DrawLabel(x + pad + 10, y, width - 48, 20, "Players: " + string.Join(", ", players), 0.84f, 0.87f, 0.76f);
-        }
-        else
-        {
-            DrawLabel(x + pad + 10, y, width - 48, 20, "Your friend only needs the join code. Relay settings are tucked away in Advanced.", 0.70f, 0.74f, 0.66f);
-        }
-    }
-
-    private void DrawStatusStrip(float x, float y, float width)
-    {
-        var hasError = !string.IsNullOrWhiteSpace(_controller.State.LastError);
-        DrawBox(x, y, width, 38, hasError ? 0.38f : 0.23f, hasError ? 0.18f : 0.30f, hasError ? 0.16f : 0.23f, " ");
-        DrawBox(x + 12, y + 11, 14, 14, hasError ? 0.72f : 0.42f, hasError ? 0.28f : 0.62f, hasError ? 0.20f : 0.35f, " ");
-        DrawLabel(x + 34, y + 8, width - 44, 22, hasError ? _controller.State.LastError : _controller.State.StatusText, 0.97f, 0.94f, 0.84f);
-    }
-
-    private void DrawHostingSaveStrip(float x, float y, float width)
-    {
-        DrawBox(x, y, width, 54, 0.20f, 0.25f, 0.20f, " ");
-        DrawLabel(x + 12, y + 5, width - 156, 20, "Hosting save", 0.78f, 0.82f, 0.70f);
-        DrawLabel(x + 12, y + 26, width - 156, 20, _controller.HostingSaveDisplayPath, 0.97f, 0.94f, 0.84f);
-
-        if (DrawButton(x + width - 136, y + 12, 28, 30, "<", 0.30f, 0.36f, 0.28f))
-        {
-            _controller.SelectPreviousHostingSave();
+            var statusY = active ? (code.Length > 0 ? 137 : 64) : 300;
+            gui.Label(new GuiRect(x, top + statusY, inner, 60), status, hasError ? _error : _muted);
         }
 
-        if (DrawButton(x + width - 102, y + 12, 28, 30, ">", 0.30f, 0.36f, 0.28f))
+        if (active)
         {
-            _controller.SelectNextHostingSave();
+            var actionY = top + height - 43;
+            var split = _controller.CanSyncWorld;
+            var actionWidth = split ? (inner - 8) / 2 : inner;
+            if (split && DrawButton(new GuiRect(x, actionY, actionWidth, 29), "Sync World"))
+                _controller.SyncWorld();
+            if (DrawButton(new GuiRect(x + inner - actionWidth, actionY, actionWidth, 29),
+                    inWorld ? (_controller.IsHost ? "End Share" : "Leave World") : "Cancel"))
+                _controller.LeaveWorld();
         }
 
-        if (DrawButton(x + width - 68, y + 12, 58, 30, "Refresh", 0.29f, 0.34f, 0.27f))
-        {
-            _controller.RefreshHostingSaveSelection();
-        }
+        gui.ConsumePointer(panel);
     }
 
-    private void DrawField(float x, float y, string label, ref string value, int maxLength)
+    private void InitializeStyles()
     {
-        DrawLabel(x, y + 3, 112, 22, label, 0.78f, 0.82f, 0.70f);
-        _gui.SetBackgroundColor(0.80f, 0.78f, 0.64f);
-        _gui.SetContentColor(0.12f, 0.14f, 0.11f);
-        value = _gui.TextField(x + 118, y, 270, 26, value, maxLength);
-        _gui.ResetColors();
+        var gui = new ReflectionGui();
+        gui.Initialize();
+        _title = gui.Style("label", 27, Paper, bold: true);
+        _label = gui.Style("label", 15, Paper, bold: true);
+        _muted = gui.Style("label", 14, Muted, wrap: true);
+        _error = gui.Style("label", 14, Alert, wrap: true);
+        _button = gui.Style("label", 15, Paper, bold: true, center: true);
+        _primary = gui.Style("label", 15, Ink, bold: true, center: true);
+        _codeStyle = gui.Style("label", 13, Accent, bold: true, center: true);
+        _field = gui.Style("label", 14, Paper);
+        _disabled = gui.Style("label", 15, Muted, bold: true, center: true);
+        _gui = gui;
     }
 
-    private void DrawBox(float x, float y, float width, float height, float r, float g, float b, string text)
+    private bool DrawButton(GuiRect rect, string text, bool primary = false, bool enabled = true)
     {
-        _gui.SetBackgroundColor(r, g, b);
-        _gui.SetContentColor(0.96f, 0.93f, 0.84f);
-        _gui.Box(x, y, width, height, text);
-        _gui.ResetColors();
-    }
+        var gui = _gui!;
+        var hovered = enabled && gui.IsHovered(rect);
+        var tint = primary && enabled ? Accent : Surface;
+        if (hovered) tint = new GuiTint(tint.R + 0.06f, tint.G + 0.06f, tint.B + 0.06f);
 
-    private void DrawLabel(float x, float y, float width, float height, string text, float r, float g, float b)
-    {
-        _gui.SetContentColor(r, g, b);
-        _gui.Label(x, y, width, height, text);
-        _gui.ResetColors();
-    }
-
-    private bool DrawButton(float x, float y, float width, float height, string text, float r, float g, float b)
-    {
-        _gui.SetBackgroundColor(r, g, b);
-        _gui.SetContentColor(0.98f, 0.96f, 0.86f);
-        var clicked = _gui.Button(x, y, width, height, text);
-        _gui.ResetColors();
-        return clicked;
-    }
-
-    private void HostOnline()
-    {
-        if (IsLocalRelayHost(_relayHost) && !_controller.AllowsInsecureLocalRelay)
-        {
-            _controller.State.SetError(
-                $"Set a public relay host, or enable {MultiplayerController.InsecureLocalRelayEnvironmentVariable}=1 for local development.");
-            _showAdvanced = true;
-            return;
-        }
-
-        _roomCode = JoinCode.CreateRoomCode();
-        _sessionKey = JoinCode.CreateSessionKey();
-        _joinCode = JoinCode.Encode(_relayHost, ParseRelayPort(), _roomCode, _sessionKey);
-        _controller.HostViaRelay(_relayHost, ParseRelayPort(), _roomCode, _sessionKey);
-    }
-
-    private void JoinOnline()
-    {
-        if (!JoinCode.TryDecode(_joinCode, out var code))
-        {
-            _controller.State.SetError("Join code is invalid.");
-            return;
-        }
-
-        _relayHost = code.RelayHost;
-        _relayPort = code.RelayPort.ToString();
-        _roomCode = code.RoomCode;
-        _sessionKey = code.SessionKey;
-        _controller.JoinViaRelay(code.RelayHost, code.RelayPort, code.RoomCode, code.SessionKey, _playerName);
-    }
-
-    private void EnsureDirectSessionKey()
-    {
-        if (string.IsNullOrWhiteSpace(_sessionKey))
-        {
-            GenerateDirectSessionKey();
-        }
-    }
-
-    private void GenerateDirectSessionKey()
-    {
-        _sessionKey = JoinCode.CreateSessionKey();
-    }
-
-    private int ParsePort()
-    {
-        return int.TryParse(_port, out var parsed) && parsed > 0 ? parsed : ProtocolConstants.DefaultPort;
-    }
-
-    private int ParseRelayPort()
-    {
-        return int.TryParse(_relayPort, out var parsed) && parsed > 0 ? parsed : ProtocolConstants.DefaultPort + 1;
-    }
-
-    private static bool IsLocalRelayHost(string host)
-    {
-        var value = (host ?? string.Empty).Trim();
-        return value.Length == 0
-            || value.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase)
-            || value.Equals("localhost", StringComparison.OrdinalIgnoreCase)
-            || value.Equals("::1", StringComparison.OrdinalIgnoreCase);
+        gui.Fill(rect, enabled ? Edge : Surface);
+        gui.Fill(new GuiRect(rect.X + 1, rect.Y + 1, rect.W - 2, rect.H - 2), tint);
+        gui.Label(rect, text, primary && enabled ? _primary : enabled ? _button : _disabled);
+        return enabled && gui.Button(rect);
     }
 }

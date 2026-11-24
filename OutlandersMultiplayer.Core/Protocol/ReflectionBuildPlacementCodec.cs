@@ -61,7 +61,7 @@ public sealed class ReflectionBuildPlacementCodec
             ?? throw new InvalidOperationException("Could not create the placement prefab key.");
     }
 
-    private object CreateFloat2(float x, float y)
+    public object CreateFloat2(float x, float y)
     {
         return Activator.CreateInstance(_float2Type, new object[] { x, y })
             ?? throw new InvalidOperationException("Could not create the placement vector.");
