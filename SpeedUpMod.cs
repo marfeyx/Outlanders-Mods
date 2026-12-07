@@ -8,13 +8,14 @@ using Il2CppTMPro;
 using MelonLoader;
 using UnityEngine;
 
-[assembly: MelonInfo(typeof(OutlandersSpeedUp.SpeedUpMod), "Outlanders Speed Up", "1.0.0", "Marfeyx")]
+[assembly: MelonInfo(typeof(OutlandersSpeedUp.SpeedUpMod), "Outlanders Speed Up", "1.0.1", "Marfeyx")]
 [assembly: MelonGame("Pomelo Games", "Outlanders")]
 
 namespace OutlandersSpeedUp;
 
 public sealed class SpeedUpMod : MelonMod
 {
+    private const int PausedIndex = -2;
     private const int NormalIndex = -1;
     private const float FasterSpeed = 15f;
     private const float FastestSpeed = 30f;
@@ -157,11 +158,15 @@ public sealed class SpeedUpMod : MelonMod
         if (world.TimeMultipliers is not { Length: > 1 } speeds)
             return true;
 
-        // Night fast-forward temporarily overrides the selected speed and saves the previous index.
-        if (world.fastForwardMode || world.BlockTimeSetting || WorldBehaviour.GamePaused)
+        if (world.BlockTimeSetting || WorldBehaviour.GamePaused)
             return false;
 
-        var nextIndex = Math.Max(0, world.TimeMultiplierIndex + 1);
+        var currentIndex = world.TimeMultiplierIndex;
+        // Night fast-forward owns the speed until dawn, but a HUD pause still needs a way to resume.
+        if (world.fastForwardMode && currentIndex != PausedIndex)
+            return false;
+
+        var nextIndex = Math.Max(0, currentIndex + 1);
         if (nextIndex >= speeds.Length)
             nextIndex = returnToNormal ? NormalIndex : 0;
 
