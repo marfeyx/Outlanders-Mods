@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net6.0</TargetFramework>
+    <AssemblyName>OutlandersSpeedUp</AssemblyName>
+    <Version>1.0.0</Version>
+    <Nullable>enable</Nullable>
+    <OutlandersPath Condition="'$(OutlandersPath)' == ''">C:\Program Files (x86)\Steam\steamapps\common\Outlanders</OutlandersPath>
+    <LoaderAssemblies>$(OutlandersPath)\MelonLoader\net6</LoaderAssemblies>
+    <GameAssemblies>$(OutlandersPath)\MelonLoader\Il2CppAssemblies</GameAssemblies>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="MelonLoader" HintPath="$(LoaderAssemblies)\MelonLoader.dll" Private="false" />
+    <Reference Include="0Harmony" HintPath="$(LoaderAssemblies)\0Harmony.dll" Private="false" />
+    <Reference Include="Il2CppInterop.Runtime" HintPath="$(LoaderAssemblies)\Il2CppInterop.Runtime.dll" Private="false" />
+    <Reference Include="Il2Cppmscorlib" HintPath="$(GameAssemblies)\Il2Cppmscorlib.dll" Private="false" />
+    <Reference Include="Assembly-CSharp" HintPath="$(GameAssemblies)\Assembly-CSharp.dll" Private="false" />
+    <Reference Include="UnityEngine.CoreModule" HintPath="$(GameAssemblies)\UnityEngine.CoreModule.dll" Private="false" />
+    <Reference Include="UnityEngine.UI" HintPath="$(GameAssemblies)\UnityEngine.UI.dll" Private="false" />
+    <Reference Include="UnityEngine.UIModule" HintPath="$(GameAssemblies)\UnityEngine.UIModule.dll" Private="false" />
+    <Reference Include="Unity.TextMeshPro" HintPath="$(GameAssemblies)\Unity.TextMeshPro.dll" Private="false" />
+  </ItemGroup>
+</Project>
