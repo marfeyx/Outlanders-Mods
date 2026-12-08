@@ -1,45 +1,44 @@
-# Outlanders Multiplayer Mod
+# Outlanders Mods
 
-Share an open Sandbox in the Windows Steam version of Outlanders with one friend. Both players need MelonLoader 0.7.3, the same mod build, and their own Steam account signed in online. Steam Networking handles the connection without a server to manage, port forwarding, or a database.
-
-## Play together
-
-1. The host opens or creates a Sandbox in Outlanders.
-2. Open **Multiplayer** in the upper-right corner or press **F8**. Select **Host World**, then **Copy Code**.
-3. The friend opens **Multiplayer**, enters the code, and selects **Join World**. You can paste a chat message with one world code or edit the code directly in the field. Outlanders opens a temporary copy of the host’s current Sandbox.
-4. The host can end sharing with **End Share**. Start sharing again to generate a new code.
-
-Both players can place buildings, drag roads, stockpiles and crop fields, prioritize construction, and change worker slots. Either player can pause, resume, or change the simulation speed. The guest follows the host’s day clock, including pauses from the host’s game menu. A cyan marker follows your friend’s cursor in the world and flashes when they click the ground. When their cursor is outside your camera view, the marker moves to the edge of the screen. Hover over a building placed during the session to see **Built by** and the player’s Steam display name.
-
-The host keeps their normal Sandbox save. Both players can change any shared building or workplace. A priority change based on an older state asks the player to check the latest setting. Building completion, recycling and worker slots follow the host's shared state and catch up automatically while you play. **Sync World** requests an immediate update without reloading the map. Decrees, individual villagers and resource inventories run on each player's PC.
-
-The Multiplayer button shows when a join is in progress. A join that arrives during a screen transition waits for the game to finish loading. Short multiplayer messages appear below the button while the panel is closed, and you can keep using the map during them.
+Three mods for the **Windows Steam** version of Outlanders with **MelonLoader 0.7.3**. Host a shared Sandbox, add faster time controls, or reduce local rendering and physics work.
 
 ## Install
 
-Close Outlanders. If you have the packaged mod, copy the three DLLs from its `Mods` folder into the `Mods` folder in your Steam Outlanders installation, then start Outlanders from Steam.
+1. Install [MelonLoader 0.7.3](https://github.com/LavaGang/MelonLoader/releases/tag/v0.7.3) for Outlanders. Launch the game through Steam once, then close it.
+2. Download `Outlanders-Mods.zip` from [Releases](https://github.com/marfeyx/Outlanders-Mods/releases).
+3. In Steam, right-click Outlanders and choose **Manage → Browse local files**. Copy the DLLs you want from the ZIP's `Mods` folder into the game's `Mods` folder. Replace older copies of the same files.
+4. Start Outlanders through Steam.
 
-To build and install from this checkout, open PowerShell in the repository:
+| Mod | Files to install | What it adds |
+| --- | --- | --- |
+| Multiplayer 0.2.13 | `OutlandersMultiplayer.Mod.dll`, `OutlandersMultiplayer.Core.dll`, `LiteNetLib.dll` | Share a Sandbox with one friend over Steam. |
+| Speed Up 1.0.1 | `OutlandersSpeedUp.dll` | Adds 15× and 30× speeds to the game's time controls. |
+| Performance 1.0.0 | `OutlandersPerformance.dll` | Reduces local Sandbox physics and graphics work. Press **F7** to toggle it. |
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\Install-OutlandersMultiplayer.ps1
-```
+For co-op, both players need the **same Multiplayer version** and **matching Speed Up setups**. Install the same Speed Up version on both PCs, or play with the game's built-in speeds on both. Performance is optional on each PC. Its toggle affects that player's rendering and physics interval while the shared clock continues at the selected speed.
 
-Use `-GamePath "D:\SteamLibrary\steamapps\common\Outlanders"` if Steam installed the game in a different library. The installer builds against the installed MelonLoader when available. On a clean install it downloads and verifies the pinned MelonLoader 0.7.3 archive. Building needs the .NET SDK.
+## Play together
 
-## Sandbox performance
+1. Both players sign in to Steam on their own accounts. The host opens or creates a Sandbox.
+2. The host opens **Multiplayer** or presses **F8**, selects **Host World**, then selects **Copy Code** and shares the code privately.
+3. The friend opens **Multiplayer**, pastes the code, then selects **Join World**. Outlanders opens a temporary copy of the host's Sandbox.
+4. Select **End Share** when finished. Start sharing again to generate a new code.
 
-Install `OutlandersPerformance.dll` in the same `Mods` folder. It works in solo and shared Sandboxes and can be installed on either PC independently. It corrects an unusually short Unity physics interval and reduces shadow distance and anti-aliasing. Press **F7** in a Sandbox to toggle the changes. The shared speed and day clock follow the game's existing controls.
+Both players can place buildings, roads, stockpiles and crop fields, set construction priorities, change worker slots, and control simulation speed. The guest follows the host's day clock. The cursor marker shows where the other player is pointing. Hover over a building placed during the session to see who built it. **Sync World** requests current shared state during play. Steam handles the connection without port forwarding.
 
-To build the performance mod, run `dotnet build .\OutlandersPerformance\OutlandersPerformance.csproj -c Release`. Pass `-p:GamePath="D:\SteamLibrary\steamapps\common\Outlanders"` for a different Steam library. Launch Outlanders with MelonLoader once before building to generate its game assemblies.
+The host keeps their normal Sandbox save. Individual villagers, resource inventories, and decrees simulate locally on each PC. Large worlds can take longer to open, and native resource searches can still limit frame rate at 15× and 30×.
 
 ## Build and test
 
+Install the .NET 8 SDK. Start Outlanders once with MelonLoader to generate its IL2CPP assemblies. From the repository root in PowerShell, run:
+
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\Build-Package.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\Build-ModSuite.ps1
 dotnet run --project .\OutlandersMultiplayer.Tests\OutlandersMultiplayer.Tests.csproj --configuration Release
 ```
 
-The mod is packaged under `artifacts\OutlandersMultiplayer\Mods`. The optional standalone relay executable is built under `artifacts\OutlandersMultiplayer\RelayServer`.
+Use `-GamePath "D:\SteamLibrary\steamapps\common\Outlanders"` for a different Steam library. The combined archive is written to `artifacts\Outlanders-Mods.zip`. The game and MelonLoader supply the assemblies needed to build and run the mods.
 
-If the multiplayer button is missing, check `MelonLoader\Latest.log` in the game folder for **Outlanders Multiplayer v0.2.12**. If a join fails, check that both players launched Outlanders through Steam, are signed in online, and are using the same game and mod versions. Share the active world code privately with your friend.
+For the standalone Multiplayer source build and installation, run `scripts\Install-OutlandersMultiplayer.ps1`. The multiplayer-only `scripts\Build-Package.ps1` also builds the optional relay executable in `artifacts\OutlandersMultiplayer\RelayServer`. Regular co-op uses Steam networking.
+
+If a mod is missing in-game, check `MelonLoader\Latest.log` in the Outlanders folder for its name and version. If a friend cannot join, check the Steam sign-in, the game versions, and the Multiplayer and Speed Up versions on both PCs.
