@@ -20,6 +20,7 @@ public sealed partial class MultiplayerController : IDisposable
 
     private readonly SessionState _state;
     private readonly Action<string> _log;
+    private readonly bool _captureNativeCompatibility;
     private RuntimeCompatibility _compatibility;
     private readonly SandboxWorldBridge? _world;
     private readonly SnapshotReceiver _snapshotReceiver = new();
@@ -64,7 +65,8 @@ public sealed partial class MultiplayerController : IDisposable
         _state = state;
         _log = log;
         _world = world;
-        _compatibility = compatibility ?? RuntimeCompatibilityProvider.Capture();
+        _captureNativeCompatibility = compatibility == null;
+        _compatibility = compatibility ?? new RuntimeCompatibility();
         RefreshHostingSaveSelection();
     }
 
@@ -806,6 +808,7 @@ public sealed partial class MultiplayerController : IDisposable
             OutlandersBuildGuid = _compatibility.OutlandersBuildGuid,
             UnityVersion = _compatibility.UnityVersion,
             ModVersion = _compatibility.ModVersion,
+            SpeedUpVersion = _compatibility.SpeedUpVersion,
             SaveHash = localSaveHash
         };
 
@@ -1243,7 +1246,8 @@ public sealed partial class MultiplayerController : IDisposable
 
     private bool EnsureRuntimeCompatibility()
     {
-        if (!_compatibility.IsComplete) _compatibility = RuntimeCompatibilityProvider.Capture();
+        if (_captureNativeCompatibility || !_compatibility.IsComplete)
+            _compatibility = RuntimeCompatibilityProvider.Capture();
         if (_compatibility.IsComplete) return true;
         _state.SetError("Could not determine the running Outlanders build, Unity runtime, or mod version.");
         return false;

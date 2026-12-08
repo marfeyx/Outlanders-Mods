@@ -39,6 +39,7 @@ public static class TestRunner
             ("handshake response carries the host display name", HandshakeResponseCarriesHostName),
             ("handshake requires non-empty session keys", HandshakeRequiresNonEmptySessionKeys),
             ("handshake rejects incompatible runtime metadata", HandshakeRejectsIncompatibleRuntimeMetadata),
+            ("handshake requires matching Speed Up installs", HandshakeRequiresMatchingSpeedUp),
             ("handshake save hash controls resync", HandshakeSaveHashControlsResync),
             ("snapshot hash gate requires handshake and exact snapshot", SnapshotHashGateRequiresHandshakeAndExactSnapshot),
             ("snapshot hash retry is targeted and bounded", SnapshotHashRetryIsTargetedAndBounded),
@@ -157,7 +158,9 @@ public static class TestRunner
         var original = CompatibleRequest(Hashing.Sha256Hex(Encoding.UTF8.GetBytes("save")));
         original.PlayerName = "Client";
         original.SessionKey = "secret";
-        var restored = HandshakeRequest.FromPayload(original.ToPayload());
+        original.SpeedUpVersion = "1.0.1";
+        var bytes = original.ToPayload();
+        var restored = HandshakeRequest.FromPayload(bytes);
 
         Assert(restored.PlayerName == original.PlayerName, "player name mismatch");
         Assert(restored.SessionKey == original.SessionKey, "session key mismatch");
@@ -165,7 +168,19 @@ public static class TestRunner
         Assert(restored.OutlandersBuildGuid == original.OutlandersBuildGuid, "build GUID mismatch");
         Assert(restored.UnityVersion == original.UnityVersion, "Unity version mismatch");
         Assert(restored.ModVersion == original.ModVersion, "mod version mismatch");
+        Assert(restored.SpeedUpVersion == original.SpeedUpVersion, "Speed Up version mismatch");
         Assert(restored.SaveHash == original.SaveHash, "save hash mismatch");
+
+        var legacyLength = bytes.Length - (Encoding.UTF8.GetByteCount(original.SpeedUpVersion) + sizeof(ushort));
+        var legacy = HandshakeRequest.FromPayload(bytes[..legacyLength]);
+        Assert(legacy.ModVersion == original.ModVersion && legacy.SpeedUpVersion.Length == 0,
+            "a handshake without the Speed Up extension should still decode");
+        AssertThrows<EndOfStreamException>(() => HandshakeRequest.FromPayload(bytes[..^1]));
+        bytes[legacyLength] = 65;
+        AssertThrows<InvalidDataException>(() => HandshakeRequest.FromPayload(bytes));
+
+        original.SpeedUpVersion = new string('x', 65);
+        AssertThrows<InvalidDataException>(() => original.ToPayload());
     }
 
     private static void HandshakeResponseCarriesHostName()
@@ -260,6 +275,33 @@ public static class TestRunner
         var wrongUnity = CompatibleRequest(hostHash);
         wrongUnity.UnityVersion = "different-unity";
         AssertRejected(wrongUnity, hostHash, "does not match host runtime");
+    }
+
+    private static void HandshakeRequiresMatchingSpeedUp()
+    {
+        var host = CompatibleRuntime();
+        var request = CompatibleRequest(string.Empty);
+        Assert(HandshakeValidator.ValidateClient(request, TestSessionKey, host) == null,
+            "players with Speed Up omitted on both PCs should be accepted");
+
+        host.SpeedUpVersion = "1.0.1";
+        var hostOnly = HandshakeValidator.ValidateClient(request, TestSessionKey, host);
+        Assert(hostOnly?.Contains("host only", StringComparison.Ordinal) == true,
+            $"a host-only Speed Up install needs a clear rejection: {hostOnly}");
+
+        request.SpeedUpVersion = host.SpeedUpVersion;
+        Assert(HandshakeValidator.ValidateClient(request, TestSessionKey, host) == null,
+            "players with matching Speed Up versions should be accepted");
+
+        request.SpeedUpVersion = "1.0.0";
+        var mismatchedVersions = HandshakeValidator.ValidateClient(request, TestSessionKey, host);
+        Assert(mismatchedVersions?.Contains("1.0.0 does not match host version 1.0.1", StringComparison.Ordinal) == true,
+            $"different Speed Up versions need a clear rejection: {mismatchedVersions}");
+
+        host.SpeedUpVersion = string.Empty;
+        var guestOnly = HandshakeValidator.ValidateClient(request, TestSessionKey, host);
+        Assert(guestOnly?.Contains("guest only", StringComparison.Ordinal) == true,
+            $"a guest-only Speed Up install needs a clear rejection: {guestOnly}");
     }
 
     private static void HandshakeRequiresNonEmptySessionKeys()

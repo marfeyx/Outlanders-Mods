@@ -65,6 +65,16 @@ public static class HandshakeValidator
             return "Session key is incorrect.";
         }
 
+        if (!StringComparer.Ordinal.Equals(request.SpeedUpVersion, host.SpeedUpVersion))
+        {
+            const string matchSetup = " Install the same Speed Up version on both PCs or remove Speed Up from both.";
+            if (string.IsNullOrEmpty(request.SpeedUpVersion))
+                return "Outlanders Speed Up is installed on the host only." + matchSetup;
+            if (string.IsNullOrEmpty(host.SpeedUpVersion))
+                return "Outlanders Speed Up is installed on the guest only." + matchSetup;
+            return $"Outlanders Speed Up version {request.SpeedUpVersion} does not match host version {host.SpeedUpVersion}." + matchSetup;
+        }
+
         if (!string.IsNullOrEmpty(request.SaveHash) && !IsSha256(request.SaveHash))
         {
             return "Client save hash is not a valid SHA-256 value.";

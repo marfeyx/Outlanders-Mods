@@ -14,7 +14,8 @@ public static class RuntimeCompatibilityProvider
             ProtocolVersion = ProtocolConstants.ProtocolVersion,
             OutlandersBuildGuid = ReadApplicationProperty("buildGUID"),
             UnityVersion = ReadApplicationProperty("unityVersion"),
-            ModVersion = ReadModVersion()
+            ModVersion = ReadVersion(typeof(RuntimeCompatibilityProvider).Assembly),
+            SpeedUpVersion = ReadSpeedUpVersion()
         };
     }
 
@@ -30,9 +31,18 @@ public static class RuntimeCompatibilityProvider
             .ToString() ?? string.Empty;
     }
 
-    private static string ReadModVersion()
+    private static string ReadSpeedUpVersion()
     {
-        var assembly = typeof(RuntimeCompatibilityProvider).Assembly;
+#if OUTLANDERS_REAL_MELONLOADER
+        var speedUp = MelonLoader.MelonBase.RegisteredMelons.FirstOrDefault(
+            melon => StringComparer.Ordinal.Equals(melon.GetType().Assembly.GetName().Name, "OutlandersSpeedUp"));
+        if (speedUp != null) return ReadVersion(speedUp.GetType().Assembly);
+#endif
+        return string.Empty;
+    }
+
+    private static string ReadVersion(Assembly assembly)
+    {
         var informationalVersion = assembly
             .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
             .InformationalVersion;

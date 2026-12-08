@@ -6,6 +6,7 @@ public sealed class RuntimeCompatibility
     public string OutlandersBuildGuid { get; set; } = string.Empty;
     public string UnityVersion { get; set; } = string.Empty;
     public string ModVersion { get; set; } = string.Empty;
+    public string SpeedUpVersion { get; set; } = string.Empty;
 
     public bool IsComplete =>
         !string.IsNullOrWhiteSpace(OutlandersBuildGuid) &&

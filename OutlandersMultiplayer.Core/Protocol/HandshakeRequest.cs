@@ -5,12 +5,15 @@ namespace OutlandersMultiplayer.Core.Protocol;
 
 public sealed class HandshakeRequest
 {
+    private const int MaxSpeedUpVersionBytes = 64;
+
     public string PlayerName { get; set; } = "Player";
     public string SessionKey { get; set; } = string.Empty;
     public ushort ProtocolVersion { get; set; } = ProtocolConstants.ProtocolVersion;
     public string OutlandersBuildGuid { get; set; } = string.Empty;
     public string UnityVersion { get; set; } = string.Empty;
     public string ModVersion { get; set; } = string.Empty;
+    public string SpeedUpVersion { get; set; } = string.Empty;
     public string SaveHash { get; set; } = string.Empty;
 
     public byte[] ToPayload()
@@ -24,6 +27,8 @@ public sealed class HandshakeRequest
         ProtocolStrings.WriteBounded(writer, SaveHash, 128);
         writer.Write(ProtocolVersion);
         ProtocolStrings.WriteBounded(writer, ModVersion, 64);
+        if (!string.IsNullOrEmpty(SpeedUpVersion))
+            ProtocolStrings.WriteBounded(writer, SpeedUpVersion, MaxSpeedUpVersionBytes);
         writer.Flush();
         return stream.ToArray();
     }
@@ -45,6 +50,8 @@ public sealed class HandshakeRequest
         {
             request.ProtocolVersion = reader.ReadUInt16();
             request.ModVersion = ProtocolStrings.ReadBounded(reader, 64);
+            if (stream.Position < stream.Length)
+                request.SpeedUpVersion = ProtocolStrings.ReadBounded(reader, MaxSpeedUpVersionBytes);
         }
         else
         {
