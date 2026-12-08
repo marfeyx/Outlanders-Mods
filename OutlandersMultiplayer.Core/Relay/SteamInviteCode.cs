@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Text.RegularExpressions;
 
 namespace OutlandersMultiplayer.Core.Relay;
 
@@ -10,6 +11,10 @@ public readonly struct SteamInviteCode
     private const ulong AccountMask = uint.MaxValue;
     private const int KeyLength = 12;
     private const int PayloadLength = sizeof(uint) + KeyLength;
+    private const int MaxPastedLength = 16384;
+    private static readonly Regex PastedCode = new(
+        @"(?<![\p{L}\p{N}])OW2-(?:(?:[A-Z0-9]{5}-){4}[A-Z0-9]{6}|[A-Z0-9]{26})(?![\p{L}\p{N}-])",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     private SteamInviteCode(ulong steamId, string sessionKey)
     {
@@ -54,6 +59,30 @@ public readonly struct SteamInviteCode
         if (!IsIndividualSteamId(id)) return false;
 
         invitation = new SteamInviteCode(id, JoinCode.ToBase32(bytes.Slice(sizeof(uint))));
+        return true;
+    }
+
+    public static bool TryReadPastedCode(string? text, out string code)
+    {
+        code = string.Empty;
+        if (string.IsNullOrWhiteSpace(text) || text.Length > MaxPastedLength) return false;
+        if (TryDecode(text.Trim(), out var wholeCode))
+        {
+            code = Encode(wholeCode.SteamId, wholeCode.SessionKey);
+            return true;
+        }
+
+        string? found = null;
+        foreach (Match match in PastedCode.Matches(text))
+        {
+            if (!TryDecode(match.Value, out var invite)) continue;
+            var candidate = Encode(invite.SteamId, invite.SessionKey);
+            if (found != null && found != candidate) return false;
+            found = candidate;
+        }
+
+        if (found == null) return false;
+        code = found;
         return true;
     }
 

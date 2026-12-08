@@ -25,6 +25,8 @@ internal static class RelayStrings
             throw new InvalidDataException($"String length {length} exceeds limit {maxUtf8Bytes}.");
         }
 
-        return Encoding.UTF8.GetString(reader.ReadBytes(length));
+        var bytes = reader.ReadBytes(length);
+        if (bytes.Length != length) throw new EndOfStreamException("A relay string is truncated.");
+        return Encoding.UTF8.GetString(bytes);
     }
 }

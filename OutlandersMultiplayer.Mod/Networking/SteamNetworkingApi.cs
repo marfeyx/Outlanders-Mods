@@ -13,6 +13,7 @@ internal static class SteamNetworkingApi
     internal const int ResultLimitExceeded = 25;
     internal const int Ready = 100;
     internal const int SendReliableNoNagle = 8 | 1;
+    internal const int SendUnreliableNoDelay = 4 | 1;
     internal const int MaxMessageBytes = 512 * 1024;
     private static readonly Lazy<IntPtr> Handle = new(LoadLibrary);
 

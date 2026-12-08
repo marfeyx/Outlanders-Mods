@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using LiteNetLib;
 using LiteNetLib.Utils;
 using OutlandersMultiplayer.Core.Protocol;
@@ -27,7 +28,11 @@ public sealed class LiteNetLibDirectTransport : IDisposable
         _peers.Clear();
         WireEvents();
         _manager = new NetManager(_listener) { AutoRecycle = true };
-        _manager.Start(port);
+        if (!_manager.Start(port))
+        {
+            Stop();
+            throw new IOException($"Couldn't open UDP port {port}. Check whether another program is using it.");
+        }
     }
 
     public void StartClient(string host, int port, string connectionKey)
@@ -36,8 +41,17 @@ public sealed class LiteNetLibDirectTransport : IDisposable
         _peers.Clear();
         WireEvents();
         _manager = new NetManager(_listener) { AutoRecycle = true };
-        _manager.Start();
-        _serverPeer = _manager.Connect(host, port, connectionKey);
+        try
+        {
+            if (!_manager.Start()) throw new IOException("Couldn't open a local UDP socket.");
+            _serverPeer = _manager.Connect(host, port, connectionKey)
+                ?? throw new IOException($"Couldn't connect to {host}:{port}.");
+        }
+        catch
+        {
+            Stop();
+            throw;
+        }
     }
 
     public void Poll()

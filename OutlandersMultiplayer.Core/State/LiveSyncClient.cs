@@ -20,10 +20,13 @@ public sealed class LiveSyncClient
         _lastCommandId = 0;
     }
 
-    public bool TryAcceptCommand(ProtocolEnvelope envelope, out CommandEnvelope? command, out string rejection)
+    public bool TryAcceptCommand(ProtocolEnvelope envelope, out CommandEnvelope? command, out string rejection) =>
+        TryAcceptCommand(envelope, out command, out rejection, out _);
+
+    public bool TryAcceptCommand(ProtocolEnvelope envelope, out CommandEnvelope? command, out string rejection, out bool alreadySeen)
     {
         command = null;
-        if (!TryBegin(envelope, ProtocolMessageType.AcceptedCommand, out rejection))
+        if (!TryBegin(envelope, ProtocolMessageType.AcceptedCommand, out rejection, out alreadySeen))
         {
             return false;
         }
@@ -38,13 +41,14 @@ public sealed class LiveSyncClient
             return false;
         }
 
-        if (command.CommandId == 0 || command.CommandId <= _lastCommandId)
+        if (command.CommandId != 0 && command.CommandId <= _lastCommandId)
         {
+            alreadySeen = true;
             rejection = $"Accepted command ID {command.CommandId} is duplicate or out of order.";
             return false;
         }
 
-        if (command.PlayerId == 0 || command.SimulationTick < 0 || string.IsNullOrWhiteSpace(command.CommandType))
+        if (command.CommandId == 0 || command.PlayerId == 0 || command.SimulationTick < 0 || string.IsNullOrWhiteSpace(command.CommandType))
         {
             rejection = "Accepted command metadata is invalid.";
             return false;
@@ -80,7 +84,7 @@ public sealed class LiveSyncClient
         authoritative = null;
         divergent = false;
         localHash = string.Empty;
-        if (!TryBegin(envelope, ProtocolMessageType.StateHash, out rejection))
+        if (!TryBegin(envelope, ProtocolMessageType.StateHash, out rejection, out _))
         {
             return false;
         }
@@ -111,8 +115,9 @@ public sealed class LiveSyncClient
         return true;
     }
 
-    private bool TryBegin(ProtocolEnvelope envelope, ProtocolMessageType expectedType, out string rejection)
+    private bool TryBegin(ProtocolEnvelope envelope, ProtocolMessageType expectedType, out string rejection, out bool alreadySeen)
     {
+        alreadySeen = false;
         if (envelope.Type != expectedType)
         {
             rejection = $"Expected {expectedType}, received {envelope.Type}.";
@@ -121,6 +126,7 @@ public sealed class LiveSyncClient
 
         if (!_sequences.Accept(envelope.Sequence))
         {
+            alreadySeen = true;
             rejection = $"Envelope sequence {envelope.Sequence} is duplicate or out of order.";
             return false;
         }

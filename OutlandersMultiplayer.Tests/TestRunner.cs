@@ -16,6 +16,9 @@ using OutlandersMultiplayer.Core.Relay;
 using OutlandersMultiplayer.Core.Session;
 using OutlandersMultiplayer.Core.Snapshots;
 using OutlandersMultiplayer.Core.State;
+using OutlandersMultiplayer.Mod.Game;
+using OutlandersMultiplayer.Mod.Networking;
+using OutlandersMultiplayer.RelayServer;
 using RelayServerHost = OutlandersMultiplayer.RelayServer.RelayServer;
 
 namespace OutlandersMultiplayer.Tests;
@@ -27,7 +30,13 @@ public static class TestRunner
         var tests = new List<(string Name, Action Body)>
         {
             ("protocol envelope round-trips", ProtocolEnvelopeRoundTrips),
+            ("protocol and relay packets reject length mismatches", WirePacketsRejectLengthMismatches),
+            ("live sync distinguishes repeated commands from invalid commands", LiveSyncDistinguishesReplayFromInvalidCommand),
+            ("cursor packets preserve world position and reject malformed input", CursorPresenceRoundTrips),
+            ("simulation clock carries speed and elapsed day time", SimulationClockRoundTrips),
+            ("dragged road and field tiles form bounded placement batches", BuildPlacementBatchRoundTrips),
             ("handshake payload carries runtime compatibility", HandshakePayloadCarriesRuntimeCompatibility),
+            ("handshake response carries the host display name", HandshakeResponseCarriesHostName),
             ("handshake requires non-empty session keys", HandshakeRequiresNonEmptySessionKeys),
             ("handshake rejects incompatible runtime metadata", HandshakeRejectsIncompatibleRuntimeMetadata),
             ("handshake save hash controls resync", HandshakeSaveHashControlsResync),
@@ -39,17 +48,30 @@ public static class TestRunner
             ("live sync state hashes detect divergence", LiveSyncStateHashesDetectDivergence),
             ("build placement payload validates and round-trips", BuildPlacementPayloadRoundTrips),
             ("build placement reflection codec preserves game fields", BuildPlacementReflectionCodecRoundTrips),
+            ("building footprints use native radians and half-tile coordinates", BuildingFootprintUsesNativeGrid),
+            ("worker slot changes preserve workplace and villager identity", WorkerSlotChangesRoundTrip),
             ("snapshot chunks reassemble and validate", SnapshotChunksReassembleAndValidate),
+            ("abandoned snapshot work stops promptly", SnapshotWorkObservesCancellation),
+            ("snapshot send pauses for backpressure and preserves chunk order", SnapshotSendPacesChunks),
+            ("snapshot ACK deadline ignores gameplay queued after the snapshot", SnapshotDrainIgnoresGameplayTail),
             ("snapshot corruption is rejected", SnapshotCorruptionIsRejected),
             ("snapshot manifest rejects negative and huge bounds", SnapshotManifestRejectsInvalidBounds),
             ("snapshot manifest rejects inconsistent totals", SnapshotManifestRejectsInconsistentTotals),
             ("snapshot receiver rejects oversized duplicate and mismatched chunks", SnapshotReceiverRejectsInvalidChunks),
             ("snapshot decompression rejects gzip bombs", SnapshotDecompressionRejectsGzipBomb),
             ("multiplayer snapshots register without overwriting saves", MultiplayerSnapshotsRegisterWithoutOverwritingSaves),
+            ("guest shutdown restores the original profile and removes only the owned mirror", SandboxWorldBridgeTests.ShutdownRemovesOwnedMirror),
+            ("guest shutdown keeps the mirror when the original profile cannot be restored", SandboxWorldBridgeTests.ShutdownProtectsUnrestoredProfile),
+            ("abandoned guest load keeps the prior local sandbox open", SandboxWorldBridgeTests.AbandonedLoadKeepsPriorSandbox),
+            ("guest join waits for native loading to finish", SandboxWorldBridgeTests.GuestJoinWaitsForNativeLoading),
+            ("quick guest rejoin preserves the local Continue selection", SandboxWorldBridgeTests.QuickGuestRejoinRestoresLocalProfile),
             ("hosting save selection excludes unsafe paths", HostingSaveSelectionExcludesUnsafePaths),
             ("relay join and protocol frames round-trip", RelayFramesRoundTrip),
             ("relay routing isolates targeted clients", RelayRoutingIsolatesTargetedClients),
             ("relay disconnects idle clients and remains available", RelayDisconnectsIdleClientsAndRemainsAvailable),
+            ("relay transport keeps an idle room alive", RelayTransportKeepsIdleRoomAlive),
+            ("relay room retirement cannot evict a replacement host", RelayRoomRetirementProtectsReplacementHost),
+            ("direct transport reports an occupied UDP port", DirectTransportReportsOccupiedPort),
             ("relay connection times out without blocking", RelayConnectionTimesOutWithoutBlocking),
             ("relay connection sends join frame asynchronously", RelayConnectionSendsJoinFrameAsynchronously),
             ("relay TLS encrypts and routes host client traffic", RelayTlsEncryptsAndRoutesTraffic),
@@ -60,7 +82,8 @@ public static class TestRunner
             ("join code contains relay room and secret", JoinCodeRoundTrips),
             ("join code escapes delimiters and backslashes", JoinCodeSpecialCharactersRoundTrip),
             ("Steam world code round-trips a full session key", SteamInviteRoundTrips),
-            ("Steam world code rejects malformed payloads", SteamInviteRejectsMalformedCode)
+            ("Steam world code rejects malformed payloads", SteamInviteRejectsMalformedCode),
+            ("Steam world code can be pasted from a chat message", SteamInviteReadsChatClipboard)
         };
 
         var failed = 0;
@@ -94,6 +117,41 @@ public static class TestRunner
         Assert(Encoding.UTF8.GetString(unpacked.Payload) == "hello", "payload mismatch");
     }
 
+    private static void WirePacketsRejectLengthMismatches()
+    {
+        var packet = ProtocolSerializer.Pack(new ProtocolEnvelope(ProtocolMessageType.TextStatus, 1, new byte[] { 123 }));
+        AssertThrows<InvalidDataException>(() => ProtocolSerializer.Unpack(packet[..^1]));
+        AssertThrows<InvalidDataException>(() => ProtocolSerializer.Unpack(packet.Concat(new byte[] { 12 }).ToArray()));
+
+        var accepted = new HandshakeResponse { Accepted = true, HostName = "Example host" }.ToPayload();
+        AssertThrows<EndOfStreamException>(() => HandshakeResponse.FromPayload(accepted[..^1]));
+        var join = new RelayJoinRequest { Role = RelayRole.Client, RoomCode = "ROOM", SessionKey = "KEY", PlayerName = "Guest" }.ToPayload();
+        AssertThrows<EndOfStreamException>(() => RelayJoinRequest.FromPayload(join[..^1]));
+
+        using var stream = new MemoryStream();
+        RelayFrame.Write(stream, new RelayFrame(RelayFrameType.Status, new byte[] { 10, 11 }));
+        var frame = stream.ToArray();
+        // Lower the inner payload length while keeping the outer frame length intact.
+        frame[5] = 1;
+        AssertThrows<InvalidDataException>(() => RelayFrame.Read(new MemoryStream(frame)));
+    }
+
+    private static void LiveSyncDistinguishesReplayFromInvalidCommand()
+    {
+        var sync = new LiveSyncClient();
+        var command = new CommandEnvelope { CommandId = 1, PlayerId = 1, CommandType = "test", JsonPayload = "{}" };
+        var valid = new ProtocolEnvelope(ProtocolMessageType.AcceptedCommand, 1, command.ToPayload());
+        Assert(sync.TryAcceptCommand(valid, out _, out _, out var firstReplay) && !firstReplay, "first command should apply");
+        Assert(!sync.TryAcceptCommand(valid, out _, out _, out var replay) && replay, "same packet should be recognized as a replay");
+
+        var repeatedCommand = new ProtocolEnvelope(ProtocolMessageType.AcceptedCommand, 2, command.ToPayload());
+        Assert(!sync.TryAcceptCommand(repeatedCommand, out _, out _, out var repeated) && repeated, "repeated command ID should be recognized as a replay");
+
+        command.CommandId = 0;
+        var invalid = new ProtocolEnvelope(ProtocolMessageType.AcceptedCommand, 3, command.ToPayload());
+        Assert(!sync.TryAcceptCommand(invalid, out _, out _, out var invalidReplay) && !invalidReplay, "invalid command metadata should not appear to be a replay");
+    }
+
     private static void HandshakePayloadCarriesRuntimeCompatibility()
     {
         var original = CompatibleRequest(Hashing.Sha256Hex(Encoding.UTF8.GetBytes("save")));
@@ -108,6 +166,80 @@ public static class TestRunner
         Assert(restored.UnityVersion == original.UnityVersion, "Unity version mismatch");
         Assert(restored.ModVersion == original.ModVersion, "mod version mismatch");
         Assert(restored.SaveHash == original.SaveHash, "save hash mismatch");
+    }
+
+    private static void HandshakeResponseCarriesHostName()
+    {
+        var original = new HandshakeResponse { Accepted = true, AssignedPlayerId = 2, SnapshotRequired = true, HostName = "Host 🌿" };
+        var bytes = original.ToPayload();
+        var current = HandshakeResponse.FromPayload(bytes);
+        Assert(current.HostName == original.HostName && current.SnapshotRequired, "host name or snapshot flag was lost");
+        var legacy = HandshakeResponse.FromPayload(bytes[..^(Encoding.UTF8.GetByteCount(original.HostName) + 2)]);
+        Assert(legacy.HostName.Length == 0 && legacy.SnapshotRequired, "legacy handshake response could not be read");
+    }
+
+    private static void CursorPresenceRoundTrips()
+    {
+        var cursor = new CursorPresence(true, -13.25f, 52.5f, 7.25f, 31);
+        var frame = new ProtocolEnvelope(ProtocolMessageType.CursorPresence, 17, cursor.ToPayload());
+        var bytes = ProtocolSerializer.Unpack(ProtocolSerializer.Pack(frame)).Payload;
+        Assert(CursorPresence.TryFromPayload(bytes, out var restored) && restored.Visible
+            && restored.X == cursor.X && restored.Y == cursor.Y && restored.Z == cursor.Z
+            && restored.Click == cursor.Click, "cursor coordinates or click were changed");
+        Assert(!CursorPresence.TryFromPayload(bytes.AsSpan(1), out _), "truncated cursor packet was accepted");
+        bytes[0] = 2;
+        Assert(!CursorPresence.TryFromPayload(bytes, out _), "unknown visibility flag was accepted");
+        bytes[0] = 1;
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(5), BitConverter.SingleToInt32Bits(float.NaN));
+        Assert(!CursorPresence.TryFromPayload(bytes, out _), "non-finite cursor position was accepted");
+    }
+
+    private static void SimulationClockRoundTrips()
+    {
+        var paused = new SimulationClockState(SimulationClockState.PauseIndex, 691199.5f, 0);
+        var state = SimulationClockState.FromPayload(paused.ToPayload());
+        Assert(state.SpeedIndex == -2 && state.TimePassed == 691199.5f && state.TimeScale == 0,
+            "paused host clock did not round-trip");
+        Assert(SimulationClockState.ReadSpeedCommand("-1") == -1 && SimulationClockState.ReadSpeedCommand("0") == 0,
+            "normal and fast native indices did not round-trip");
+        AssertThrows<InvalidDataException>(() => SimulationClockState.ReadSpeedCommand("-3"));
+        AssertThrows<InvalidDataException>(() => SimulationClockState.FromPayload(new byte[11]));
+        AssertThrows<InvalidDataException>(() => new SimulationClockState(-1, float.NaN, 1).ToPayload());
+    }
+
+    private static void BuildPlacementBatchRoundTrips()
+    {
+        static BuildPlacementIntent Tile(int key, float x) => new()
+        {
+            Category = BuildPlacementIntent.BuildingPrefabCategory,
+            Key = key,
+            PositionX = x,
+            PositionY = 6,
+            SizeX = 1,
+            SizeY = 1
+        };
+        foreach (var blueprint in new[] { 11, 19 })
+        {
+            var drag = new BuildPlacementBatchIntent { Placements = new[] { Tile(blueprint, 2), Tile(blueprint, 3) } };
+            var result = BuildPlacementBatchIntent.FromJson(drag.ToJson()).Placements;
+            Assert(result.Length == 2 && result[1].Key == blueprint && result[1].PositionX == 3,
+                "building drag lost a placement");
+        }
+        AssertThrows<InvalidDataException>(() => new BuildPlacementBatchIntent
+        {
+            Placements = new[] { Tile(11, 2), Tile(11, 2) }
+        }.ToJson());
+        AssertThrows<InvalidDataException>(() => new BuildPlacementBatchIntent
+        {
+            Placements = new[] { Tile(11, 2), Tile(19, 3) }
+        }.ToJson());
+    }
+
+    private static void AssertThrows<T>(Action action) where T : Exception
+    {
+        try { action(); }
+        catch (T) { return; }
+        throw new InvalidOperationException($"Expected {typeof(T).Name}.");
     }
 
     private static void HandshakeRejectsIncompatibleRuntimeMetadata()
@@ -338,6 +470,39 @@ public static class TestRunner
         Assert(rejected, "non-building placement category should be rejected");
     }
 
+    private static void BuildingFootprintUsesNativeGrid()
+    {
+        var placement = new BuildPlacementIntent
+        {
+            Category = BuildPlacementIntent.BuildingPrefabCategory,
+            Key = 3,
+            PositionX = 10.5f,
+            PositionY = 18f,
+            SizeX = 4,
+            SizeY = 3
+        };
+        (float Angle, PlacementFootprint Footprint)[] cases =
+        {
+            (0, new PlacementFootprint(8, 16, 5, 4)),
+            (MathF.PI / 2, new PlacementFootprint(9, 16, 3, 4)),
+            (MathF.PI, new PlacementFootprint(8, 16, 5, 4)),
+            (MathF.PI * 1.5f, new PlacementFootprint(9, 16, 3, 4))
+        };
+        foreach (var (angle, expected) in cases)
+        {
+            placement.Rotation = angle;
+            Assert(PlacementFootprint.TryCreate(placement, out var footprint) && footprint == expected,
+                $"Rotation {angle} should cover {expected}.");
+        }
+        placement.Rotation = 90;
+        Assert(!PlacementFootprint.TryCreate(placement, out _), "Degrees should fail native rotation validation.");
+        placement.Rotation = MathF.PI / 4;
+        Assert(!PlacementFootprint.TryCreate(placement, out _), "A diagonal rotation should fail grid validation.");
+        placement.Rotation = 0;
+        placement.PositionX += 0.125f;
+        Assert(!PlacementFootprint.TryCreate(placement, out _), "An off-grid position should fail validation.");
+    }
+
     private static void BuildPlacementReflectionCodecRoundTrips()
     {
         var codec = new ReflectionBuildPlacementCodec(
@@ -386,6 +551,85 @@ public static class TestRunner
 
         Assert(restored.SequenceEqual(bytes), "restored snapshot does not match original");
         Assert(package.Manifest.Sha256 == Hashing.Sha256Hex(bytes), "hash mismatch");
+    }
+
+    private static void SnapshotWorkObservesCancellation()
+    {
+        var save = Encoding.UTF8.GetBytes("Sandbox data spanning multiple compressed chunks");
+        var package = SnapshotService.Create("Sandbox.dat", save, chunkSize: 8);
+        using var canceled = new CancellationTokenSource();
+        canceled.Cancel();
+        AssertThrows<OperationCanceledException>(() => SnapshotService.Create("Sandbox.dat", save, 8, canceled.Token));
+        AssertThrows<OperationCanceledException>(() => SnapshotService.Reassemble(package.Manifest, package.Chunks, canceled.Token));
+
+        using var canceledDuringRead = new CancellationTokenSource();
+        IEnumerable<SnapshotChunk> Chunks()
+        {
+            yield return package.Chunks[0];
+            canceledDuringRead.Cancel();
+            yield return package.Chunks[1];
+            throw new InvalidOperationException("An abandoned snapshot must stop reading further chunks.");
+        }
+
+        AssertThrows<OperationCanceledException>(() => SnapshotService.Reassemble(package.Manifest, Chunks(), canceledDuringRead.Token));
+        Assert(SnapshotService.Reassemble(package.Manifest, package.Chunks).SequenceEqual(save),
+            "a canceled transfer should not prevent retrying the same snapshot");
+    }
+
+    private static void SnapshotSendPacesChunks()
+    {
+        var save = Enumerable.Range(0, 128).Select(value => (byte)value).ToArray();
+        var package = SnapshotService.Create("Sandbox.dat", save, chunkSize: 8);
+        Assert(package.Chunks.Count > SnapshotSendCursor.ChunksPerPoll, "fixture must span multiple frame budgets");
+        var sender = new SnapshotSendCursor("Guest", package);
+        var received = new List<SnapshotChunk>();
+
+        sender.Pump(SnapshotSendCursor.PauseAtQueuedBytes, received.Add);
+        Assert(received.Count == 0 && !sender.IsComplete, "the blocked queue should not consume any chunks");
+        const int queuedCommandBytes = 128;
+        sender.Pump(queuedCommandBytes, received.Add);
+        Assert(received.Count == SnapshotSendCursor.ChunksPerPoll && !sender.IsComplete,
+            "an outgoing gameplay command should not stop the next snapshot slice from progressing");
+        sender.Pump(SnapshotSendCursor.PauseAtQueuedBytes, received.Add);
+        Assert(received.Count == SnapshotSendCursor.ChunksPerPoll, "backpressure should preserve the next chunk intact");
+
+        for (var poll = 0; poll < package.Chunks.Count && !sender.IsComplete; poll++)
+            sender.Pump(queuedCommandBytes, received.Add);
+        Assert(sender.IsComplete, "a continuously nonempty queue with headroom should not starve the snapshot");
+        sender.Pump(0, received.Add);
+        Assert(received.Select(chunk => chunk.Index).SequenceEqual(Enumerable.Range(0, package.Chunks.Count)),
+            "every chunk should be sent exactly once and in order");
+        Assert(SnapshotService.Reassemble(package.Manifest, received).SequenceEqual(save),
+            "pacing should preserve the shared Sandbox contents");
+    }
+
+    private static void SnapshotDrainIgnoresGameplayTail()
+    {
+        var queue = new SteamSendQueue();
+        var firstAction = new byte[] { 1 };
+        var lastSnapshot = new byte[] { 2, 3 };
+        var laterAction = new byte[] { 4, 5, 6 };
+        queue.Enqueue(ProtocolMessageType.AcceptedCommand, firstAction);
+        queue.Enqueue(ProtocolMessageType.SnapshotManifest, new byte[] { 7 });
+        queue.Enqueue(ProtocolMessageType.SnapshotChunk, lastSnapshot);
+        queue.Enqueue(ProtocolMessageType.AcceptedCommand, laterAction);
+
+        Assert(queue.TryPeek(out var packet) && ReferenceEquals(packet, firstAction), "older reliable gameplay must stay ahead");
+        queue.MarkSent();
+        Assert(queue.HasSnapshotPackets, "the deadline must wait for the unsent snapshot manifest");
+        queue.MarkSent();
+        Assert(queue.HasSnapshotPackets && queue.TryPeek(out packet) && ReferenceEquals(packet, lastSnapshot),
+            "the deadline must wait for the unsent last snapshot chunk");
+        queue.MarkSent();
+        Assert(!queue.HasSnapshotPackets && queue.TryPeek(out packet) && ReferenceEquals(packet, laterAction),
+            "later reliable gameplay must not delay the snapshot ACK deadline");
+        Assert(queue.QueuedBytes == laterAction.Length, "byte accounting must retain the unsent gameplay tail");
+
+        queue.Enqueue(ProtocolMessageType.SnapshotManifest, new byte[] { 8 });
+        queue.MarkSent();
+        Assert(queue.HasSnapshotPackets, "a retry must wait for its own manifest to reach Steam");
+        queue.MarkSent();
+        Assert(!queue.HasSnapshotPackets && queue.QueuedBytes == 0, "the retry should drain exactly once");
     }
 
     private static void SnapshotCorruptionIsRejected()
@@ -745,6 +989,79 @@ public static class TestRunner
         }
     }
 
+    private static void RelayTransportKeepsIdleRoomAlive() => RelayTransportKeepsIdleRoomAliveAsync().GetAwaiter().GetResult();
+
+    private static void RelayRoomRetirementProtectsReplacementHost()
+    {
+        using var previousHost = new RelayConnection(new TcpClient(), new MemoryStream());
+        using var nextHost = new RelayConnection(new TcpClient(), new MemoryStream());
+        var join = CreateRelayJoinRequest();
+        join.Role = RelayRole.Host;
+
+        var room = new RelayRoom(join.RoomCode);
+        Assert(room.TryJoin(previousHost, join, out _) == RoomJoinResult.Joined,
+            "the first host should join the room");
+        room.Leave(previousHost);
+        Assert(room.TryJoin(nextHost, join, out _) == RoomJoinResult.Joined,
+            "the replacement host should still be able to win before retirement");
+        Assert(!room.TryRetireIfEmpty(), "cleanup must leave the replacement host's room registered");
+
+        room.Leave(nextHost);
+        Assert(room.TryRetireIfEmpty(), "cleanup should retire an empty room");
+        Assert(room.TryJoin(previousHost, join, out _) == RoomJoinResult.Retired,
+            "a join that already obtained the old room reference must retry in the registry");
+    }
+
+    private static async Task RelayTransportKeepsIdleRoomAliveAsync()
+    {
+        using var shutdown = new CancellationTokenSource();
+        var server = new RelayServerHost(port: 0, clientReadTimeout: TimeSpan.FromMilliseconds(600),
+            listenAddress: IPAddress.Loopback, allowInsecureLocalhost: true);
+        var serverTask = server.RunAsync(shutdown.Token);
+        using var host = new TcpRelayTransport(TimeSpan.FromSeconds(2), connectAsync: null,
+            security: RelayTransportSecurity.InsecureLocalhost, certificateValidationCallback: null, keepAliveInterval: TimeSpan.FromMilliseconds(60));
+        try
+        {
+            var joined = false;
+            var join = CreateRelayJoinRequest();
+            join.Role = RelayRole.Host;
+            host.StatusReceived += status => joined = status == "relay-connected";
+            host.Connect("127.0.0.1", server.ListeningPort, join);
+            WaitUntil(() => joined, TimeSpan.FromSeconds(2), host.Poll, "host did not join the idle room");
+
+            await Task.Delay(TimeSpan.FromMilliseconds(1400));
+            Assert(host.IsRunning, "idle host disconnected before its guest arrived");
+
+            using var guest = new TcpClient { ReceiveTimeout = 2000 };
+            await guest.ConnectAsync(IPAddress.Loopback, server.ListeningPort);
+            var guestStream = guest.GetStream();
+            join.Role = RelayRole.Client;
+            RelayFrame.Write(guestStream, new RelayFrame(RelayFrameType.Join, join.ToPayload()));
+            var response = RelayFrame.Read(guestStream);
+            Assert(response.Type == RelayFrameType.Status && response.GetUtf8Payload() == "relay-connected",
+                "guest could not join the idle host");
+        }
+        finally
+        {
+            host.Stop();
+            shutdown.Cancel();
+            await serverTask.WaitAsync(TimeSpan.FromSeconds(3));
+        }
+    }
+
+    private static void DirectTransportReportsOccupiedPort()
+    {
+        using var reserved = new UdpClient(new IPEndPoint(IPAddress.Any, 0));
+        var port = ((IPEndPoint)reserved.Client.LocalEndPoint!).Port;
+        using var direct = new LiteNetLibDirectTransport();
+        AssertThrows<IOException>(() => direct.StartServer(port));
+        Assert(!direct.IsRunning, "direct host reported running after bind failed");
+
+        reserved.Dispose();
+        direct.StartServer(port);
+        Assert(direct.IsRunning, "direct host could not retry after the port was freed");
+    }
+
     private static void RelayConnectionSendsJoinFrameAsynchronously()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -1076,6 +1393,23 @@ public static class TestRunner
         Assert(!SteamInviteCode.TryDecode("OW2-AAAAA-AAAAA-AAAAA-AAAAA-AAAAAA", out _), "zero Steam account should be rejected");
     }
 
+    private static void SteamInviteReadsChatClipboard()
+    {
+        var code = SteamInviteCode.Encode(0x01100001_FFFFFFFEUL, JoinCode.CreateSessionKey());
+        var alternate = SteamInviteCode.Encode(0x01100001_FFFFFFFDUL, JoinCode.CreateSessionKey());
+        var compact = "OW2-" + code.Substring(4).Replace("-", string.Empty);
+        var message = "Join the sandbox we're sharing tonight.\r\n" + new string(' ', 80) + "`" + code.ToLowerInvariant() + "`";
+        Assert(SteamInviteCode.TryReadPastedCode(message, out var pasted) && pasted == code,
+            "a formatted code after a chat message should be extracted and normalized");
+        Assert(SteamInviteCode.TryReadPastedCode($"Use {compact}, see you there.", out pasted) && pasted == code,
+            "the compact invite should also work in a chat message");
+        Assert(SteamInviteCode.TryReadPastedCode($"Use {code} (again, {code})", out pasted) && pasted == code,
+            "repeating one invite should be unambiguous");
+        Assert(!SteamInviteCode.TryReadPastedCode($"{code} or {alternate}", out pasted) && pasted.Length == 0,
+            "a message with different codes should require a choice");
+        Assert(!SteamInviteCode.TryReadPastedCode($"{code}x", out _), "a partial match in a longer token should be rejected");
+    }
+
     private static RuntimeCompatibility CompatibleRuntime()
     {
         return new RuntimeCompatibility
@@ -1299,6 +1633,45 @@ public static class TestRunner
         Assert(decoded.RelayPort == 17668, "escaped join code relay port mismatch");
         Assert(decoded.RoomCode == roomCode, "escaped room code mismatch");
         Assert(decoded.SessionKey == sessionKey, "escaped session key mismatch");
+    }
+
+    private static void WorkerSlotChangesRoundTrip()
+    {
+        var intent = new WorkerSlotIntent
+        {
+            PositionX = 4.5f,
+            PositionY = -8,
+            BuildingCategory = 3,
+            BuildingKey = 17,
+            Delta = -1,
+            PlacementId = ulong.MaxValue - 1,
+            Worker = new WorkerIdentity { NameKey = 1, Civilization = 2, NameValue = 3, Birth = -17.25f }
+        };
+        var decoded = WorkerSlotIntent.FromJson(intent.ToJson());
+        Assert(decoded.PositionX == 4.5f && decoded.PositionY == -8 &&
+            decoded.BuildingCategory == 3 && decoded.BuildingKey == 17 && decoded.Delta == -1 &&
+            decoded.PlacementId == ulong.MaxValue - 1,
+            "worker command changed its workplace or slot operation");
+        Assert(decoded.Worker is { NameKey: 1, Civilization: 2, NameValue: 3, Birth: -17.25f },
+            "worker command changed its villager selection");
+
+        intent.Delta = 1;
+        AssertThrowsInvalidData(() => intent.ToJson(), "an add command must not select a worker");
+        intent.Worker = null;
+        intent.PlacementId = 0;
+        var initialWorkplace = intent.ToJson();
+        Assert(!initialWorkplace.Contains("PlacementId", StringComparison.Ordinal) &&
+            WorkerSlotIntent.FromJson(initialWorkplace) is { Worker: null, PlacementId: 0 },
+            "an existing snapshot workplace must use the implicit initial placement ID");
+        intent.Delta = 3;
+        AssertThrowsInvalidData(() => intent.ToJson(), "worker commands must change one slot at a time");
+    }
+
+    private static void AssertThrowsInvalidData(Action action, string message)
+    {
+        try { action(); }
+        catch (InvalidDataException) { return; }
+        throw new InvalidOperationException(message);
     }
 
     private static void Assert(bool condition, string message)

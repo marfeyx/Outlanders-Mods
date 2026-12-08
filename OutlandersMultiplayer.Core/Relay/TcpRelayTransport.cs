@@ -17,12 +17,15 @@ namespace OutlandersMultiplayer.Core.Relay;
 public sealed class TcpRelayTransport : IRelayTransport
 {
     public static readonly TimeSpan DefaultConnectTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan DefaultKeepAliveInterval = TimeSpan.FromSeconds(30);
+    private static readonly byte[] KeepAliveFrame = SerializeFrame(new RelayFrame(RelayFrameType.Status, Array.Empty<byte>()));
 
     private readonly ConcurrentQueue<QueuedCallback> _callbacks = new();
     private readonly ConcurrentDictionary<int, Task> _workers = new();
     private readonly object _lifecycleLock = new();
     private readonly object _sendLock = new();
     private readonly TimeSpan _connectTimeout;
+    private readonly TimeSpan _keepAliveInterval;
     private readonly Func<TcpClient, string, int, Task> _connectAsync;
     private readonly RelayTransportSecurity _security;
     private readonly RemoteCertificateValidationCallback? _certificateValidationCallback;
@@ -46,13 +49,16 @@ public sealed class TcpRelayTransport : IRelayTransport
         TimeSpan? connectTimeout,
         Func<TcpClient, string, int, Task>? connectAsync,
         RelayTransportSecurity? security,
-        RemoteCertificateValidationCallback? certificateValidationCallback)
+        RemoteCertificateValidationCallback? certificateValidationCallback,
+        TimeSpan? keepAliveInterval = null)
     {
         _connectTimeout = connectTimeout ?? DefaultConnectTimeout;
         if (_connectTimeout <= TimeSpan.Zero)
         {
             throw new ArgumentOutOfRangeException(nameof(connectTimeout));
         }
+        _keepAliveInterval = keepAliveInterval ?? DefaultKeepAliveInterval;
+        if (_keepAliveInterval <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(keepAliveInterval));
 
         _connectAsync = connectAsync ?? ((client, host, port) => client.ConnectAsync(host, port));
         _security = security ?? RelayTransportSecurity.Tls;
@@ -244,7 +250,18 @@ public sealed class TcpRelayTransport : IRelayTransport
             var activeStream = _stream;
             if (activeStream != null)
             {
-                await ReadLoopAsync(generation, activeStream, lifetime.Token).ConfigureAwait(false);
+                using var session = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+                var keepAlive = SendKeepAliveAsync(client, activeStream, session.Token);
+                try
+                {
+                    await ReadLoopAsync(generation, activeStream, session.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    session.Cancel();
+                    client.Close();
+                    await keepAlive.ConfigureAwait(false);
+                }
             }
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
@@ -276,6 +293,32 @@ public sealed class TcpRelayTransport : IRelayTransport
 
             try { client.Close(); } catch { }
             lifetime.Dispose();
+        }
+    }
+
+    private async Task SendKeepAliveAsync(TcpClient client, Stream stream, CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(_keepAliveInterval, cancellationToken).ConfigureAwait(false);
+                lock (_sendLock)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    // Existing relays ignore client status frames while counting them as traffic.
+                    stream.Write(KeepAliveFrame, 0, KeepAliveFrame.Length);
+                    stream.Flush();
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+        {
+            // Wake the reader so the normal disconnect path reports the connection loss.
+            client.Close();
         }
     }
 

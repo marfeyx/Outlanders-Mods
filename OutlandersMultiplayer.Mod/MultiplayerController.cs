@@ -14,7 +14,7 @@ using OutlandersMultiplayer.Mod.Networking;
 
 namespace OutlandersMultiplayer.Mod;
 
-public sealed class MultiplayerController : IDisposable
+public sealed partial class MultiplayerController : IDisposable
 {
     public const string InsecureLocalRelayEnvironmentVariable = "OUTLANDERS_RELAY_ALLOW_INSECURE_LOCALHOST";
 
@@ -24,6 +24,7 @@ public sealed class MultiplayerController : IDisposable
     private readonly SandboxWorldBridge? _world;
     private readonly SnapshotReceiver _snapshotReceiver = new();
     private readonly Dictionary<string, string> _relayPlayerNames = new(StringComparer.Ordinal);
+    private readonly Dictionary<uint, string> _worldPlayerNames = new();
     private readonly LiveSyncHost _liveSyncHost = new();
     private readonly LiveSyncClient _liveSyncClient = new();
     private readonly SnapshotHashTracker _snapshotHashes = new();
@@ -39,15 +40,11 @@ public sealed class MultiplayerController : IDisposable
     private bool _worldSession;
     private int? _sharedWorldIdentity;
     private bool _guestReady;
-    private bool _refreshLoading;
+    private bool _retryConstructionRefresh;
+    private readonly HashSet<BuildingAddress> _pendingConstructionRepairs = new();
     private bool _initialLoadScheduled;
-    private DateTime _nextWorldSync;
-    private DateTime _refreshDeadline;
-    private DateTime _lastRefreshRequest;
-    private DateTime _lastHostRefresh;
-    private bool _refreshCapturing;
-    private const int SyncIntervalSeconds = 120;
-    private DateTime _progressDeadline;
+    private long _lastRefreshRequest;
+    private long _progressDeadline;
     private string? _worldFailure;
     private string? _joiningPeer;
     private readonly Queue<ProtocolEnvelope> _deferredWorldMessages = new();
@@ -56,6 +53,7 @@ public sealed class MultiplayerController : IDisposable
     private string _hostName = "Host";
 
     private static readonly TimeSpan WorldProgressTimeout = TimeSpan.FromSeconds(75);
+    private const string ConstructionCatchUpNotice = "A building update is catching up from the host.";
 
     private const string HostSenderId = "host";
     private IReadOnlyList<string> _hostingSaveCandidates = Array.Empty<string>();
@@ -71,13 +69,17 @@ public sealed class MultiplayerController : IDisposable
     }
 
     public SessionState State => _state;
-    public uint LocalPlayerId => !_worldSession || _isHost || (_guestReady && !_refreshLoading) ? _localPlayerId : 0;
+    public uint LocalPlayerId => !_worldSession || _isHost || CanSyncWorld ? _localPlayerId : 0;
     public bool IsHost => _isHost;
     public bool HasSession => _worldSession || _transport != null || _relayTransport != null;
     public bool CanHostWorld => _world?.IsSandboxReady == true;
     public string WorldCode { get; private set; } = string.Empty;
-    public bool CanSyncWorld => IsWorldGuest && !_refreshLoading;
+    public bool CanSyncWorld => IsWorldGuest && !_initialLoadScheduled;
     public bool IsWorldGuest => _worldSession && !_isHost && _guestReady;
+    internal bool UsesHostConstruction => _worldSession && !_isHost && (_guestReady || _initialLoadScheduled);
+    internal bool IsSharedWorld => _worldSession;
+    internal int? ActiveWorldIdentity => _sharedWorldIdentity;
+    internal int WorldSessionGeneration { get; private set; }
     public bool AllowsInsecureLocalRelay =>
         string.Equals(
             Environment.GetEnvironmentVariable(InsecureLocalRelayEnvironmentVariable),
@@ -210,7 +212,8 @@ public sealed class MultiplayerController : IDisposable
         }
     }
 
-    private void ExtendProgressDeadline() => _progressDeadline = DateTime.UtcNow + WorldProgressTimeout;
+    private void ExtendProgressDeadline(TimeSpan? allowed = null) =>
+        _progressDeadline = Environment.TickCount64 + (long)(allowed ?? WorldProgressTimeout).TotalMilliseconds;
 
     private void FailWorld(string reason)
     {
@@ -221,13 +224,16 @@ public sealed class MultiplayerController : IDisposable
     {
         if (_joiningPeer != connectionId && !_readyPeers.Contains(connectionId)) return;
         if (_joiningPeer == connectionId) _joiningPeer = null;
+        _hostJoinDeadline = 0;
         _readyPeers.Remove(connectionId);
+        ResetCursorPresence();
         _relayPlayerNames.Remove(connectionId);
+        _worldPlayerNames.Clear();
         _liveSyncHost.UnregisterPlayer(connectionId);
         _snapshotHashes.UnregisterPeer(connectionId);
         _hostSnapshot = null;
-        _refreshCapturing = false;
-        _lastHostRefresh = default;
+        if (_pendingHostSnapshot?.ConnectionId == connectionId) CancelPendingHostSnapshot();
+        if (_steamSnapshotSend?.ConnectionId == connectionId) _steamSnapshotSend = null;
         UpdateHostPlayers();
     }
 
@@ -270,30 +276,30 @@ public sealed class MultiplayerController : IDisposable
         void CaptureFailed(string reason)
         {
             if (_joiningPeer != connectionId) return;
-            Reject($"The host’s sandbox could not be shared. {reason}");
+            Reject("The host couldn’t share the sandbox. Ask them to check Outlanders and try again.");
+            _log($"Could not share the sandbox: {reason}");
             WorldPeerDisconnected(connectionId);
+            _state.SetNotice("Your sandbox could not be shared. Check that it is open and try again.");
         }
 
         _world!.Capture(bytes =>
         {
             if (_joiningPeer != connectionId) return;
-            try
+            StartSnapshotPackaging(connectionId, bytes, package =>
             {
-                _hostSnapshot = SnapshotService.Create("Sandbox.dat", bytes);
+                _hostSnapshot = package;
                 var response = ValidateHandshake(request);
                 response.SnapshotRequired = true;
+                response.HostName = _hostName;
                 response.AssignedPlayerId = _nextPlayerId++;
+                _worldPlayerNames[response.AssignedPlayerId] = request.PlayerName;
                 _liveSyncHost.RegisterPlayer(connectionId, response.AssignedPlayerId);
                 _snapshotHashes.RegisterPeer(connectionId);
                 _snapshotHashes.ExpectSnapshot(connectionId, _hostSnapshot.Manifest.SnapshotId);
                 _relayTransport!.SendToClient(connectionId,
                     new ProtocolEnvelope(ProtocolMessageType.HandshakeAccepted, NextSequence(), response.ToPayload()));
                 SendRelaySnapshot(connectionId);
-            }
-            catch (Exception ex)
-            {
-                CaptureFailed(ex.Message);
-            }
+            }, CaptureFailed);
         }, CaptureFailed);
     }
 
@@ -306,39 +312,24 @@ public sealed class MultiplayerController : IDisposable
 
     public void SyncWorld()
     {
-        if (!CanSyncWorld || (DateTime.UtcNow - _lastRefreshRequest).TotalSeconds < 5) return;
-        _lastRefreshRequest = DateTime.UtcNow;
-        _relayTransport?.Send(new ProtocolEnvelope(ProtocolMessageType.WorldRefreshRequest, NextSequence(), Array.Empty<byte>()));
-        _state.SetStatus(SessionStatus.Connected, "Getting the latest sandbox…");
+        if (RequestWorldUpdates() && _pendingConstructionRepairs.Count == 0)
+            _state.SetNotice("Requested the host’s latest construction and clock updates.");
     }
 
-    private void RefreshWorldForPeer(string connectionId)
+    private bool RequestWorldUpdates()
     {
-        if (!_readyPeers.Contains(connectionId) || _hostSnapshot != null || _refreshCapturing) return;
-        _refreshCapturing = true;
-        _lastHostRefresh = DateTime.UtcNow;
-        _nextWorldSync = _lastHostRefresh.AddSeconds(SyncIntervalSeconds);
-        _world!.Capture(bytes =>
-        {
-            _refreshCapturing = false;
-            if (!_readyPeers.Contains(connectionId)) return;
-            try
-            {
-                _hostSnapshot = SnapshotService.Create("Sandbox.dat", bytes);
-                _snapshotHashes.ExpectSnapshot(connectionId, _hostSnapshot.Manifest.SnapshotId);
-                _refreshDeadline = DateTime.UtcNow + WorldProgressTimeout;
-                SendRelaySnapshot(connectionId);
-            }
-            catch (Exception ex)
-            {
-                _hostSnapshot = null;
-                SendRelayRejection(connectionId, "Could not refresh the sandbox. " + ex.Message);
-            }
-        }, reason =>
-        {
-            _refreshCapturing = false;
-            SendRelayRejection(connectionId, reason);
-        });
+        var now = Environment.TickCount64;
+        if (!CanSyncWorld || (_lastRefreshRequest != 0 && now - _lastRefreshRequest < 1000)) return false;
+        _lastRefreshRequest = now;
+        _relayTransport?.Send(new ProtocolEnvelope(ProtocolMessageType.WorldRefreshRequest, NextSequence(), Array.Empty<byte>()));
+        return true;
+    }
+
+    internal void ReportConstructionRepaired(BuildingAddress address)
+    {
+        if (!_pendingConstructionRepairs.Remove(address) || _pendingConstructionRepairs.Count != 0) return;
+        _retryConstructionRefresh = false;
+        if (_state.Notice == ConstructionCatchUpNotice) _state.SetNotice(string.Empty);
     }
 
     private void BroadcastToPeers(ProtocolEnvelope envelope)
@@ -346,10 +337,13 @@ public sealed class MultiplayerController : IDisposable
         _transport?.Broadcast(envelope);
         if (_worldSession)
         {
-            if (_joiningPeer != null && _hostSnapshot != null)
-                _relayTransport?.SendToClient(_joiningPeer, envelope);
+            if (envelope.Type == ProtocolMessageType.AcceptedCommand && _joiningPeer is { } joiningPeer &&
+                !BufferSnapshotCommand(joiningPeer, envelope) && _hostSnapshot != null)
+                _relayTransport?.SendToClient(joiningPeer, envelope);
             foreach (var peer in _readyPeers)
-                _relayTransport?.SendToClient(peer, envelope);
+            {
+                if (!BufferSnapshotCommand(peer, envelope)) _relayTransport?.SendToClient(peer, envelope);
+            }
         }
         else
         {
@@ -385,7 +379,7 @@ public sealed class MultiplayerController : IDisposable
             _log($"Client disconnected: {peer} ({info.Reason})");
         };
         _transport.MessageReceived += HandleHostMessage;
-        _transport.StartServer(port);
+        if (!TryStartDirectConnection(() => _transport.StartServer(port))) return;
         _state.SetPlayers(new[] { "Host" });
         _state.SetStatus(SessionStatus.Hosting, $"Hosting on UDP {port}");
         _log($"Hosting Outlanders multiplayer from {savePath}");
@@ -410,8 +404,24 @@ public sealed class MultiplayerController : IDisposable
             _state.SetStatus(SessionStatus.Offline, $"Disconnected: {info.Reason}");
         };
         _transport.MessageReceived += HandleClientMessage;
-        _transport.StartClient(host, port, _sessionKey);
+        if (!TryStartDirectConnection(() => _transport.StartClient(host, port, _sessionKey))) return;
         _state.SetStatus(SessionStatus.Joining, $"Joining {host}:{port}");
+    }
+
+    private bool TryStartDirectConnection(Action start)
+    {
+        try
+        {
+            start();
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or System.Net.Sockets.SocketException or ArgumentException)
+        {
+            Disconnect();
+            _state.SetError(ex.Message);
+            _log(ex.Message);
+            return false;
+        }
     }
 
     public void HostViaRelay(string relayHost, int relayPort, string roomCode, string sessionKey)
@@ -488,18 +498,23 @@ public sealed class MultiplayerController : IDisposable
     {
         try
         {
-            _transport?.Poll();
-            _relayTransport?.Poll();
-            if (_worldSession)
+            // A scene can change between native updates. Retire the old session
+            // before transport callbacks can apply an action to the next world.
+            if (_worldSession && (_isHost || _guestReady) && _world?.WorldIdentity != _sharedWorldIdentity)
+                FailWorld("The shared sandbox was closed.");
+            if (_worldFailure == null)
             {
-                if ((_isHost || (_guestReady && !_refreshLoading)) && _world?.WorldIdentity != _sharedWorldIdentity)
-                    FailWorld("The shared sandbox was closed.");
-                else if (!_isHost && (!_guestReady || _refreshLoading) && DateTime.UtcNow >= _progressDeadline)
-                    FailWorld("The sandbox stopped loading. Check that your friend is still hosting.");
-                else if (_isHost && _readyPeers.Count == 1)
+                _transport?.Poll();
+                _relayTransport?.Poll();
+                if (_worldSession && _worldFailure == null)
                 {
-                    if (_hostSnapshot != null && DateTime.UtcNow >= _refreshDeadline) _hostSnapshot = null;
-                    if (DateTime.UtcNow >= _nextWorldSync) RefreshWorldForPeer(_readyPeers.First());
+                    PollSnapshotWork();
+                    CompleteGuestJoin();
+                    PumpSteamSnapshot();
+                    CheckPendingWorldJoin();
+                    if (_retryConstructionRefresh && RequestWorldUpdates()) _retryConstructionRefresh = false;
+                    if (!_isHost && !CanSyncWorld && Environment.TickCount64 >= _progressDeadline)
+                        FailWorld("The sandbox stopped loading. Check that your friend is still hosting.");
                 }
             }
         }
@@ -512,7 +527,7 @@ public sealed class MultiplayerController : IDisposable
 
         if (_worldFailure is { } failure)
         {
-            Disconnect();
+            LeaveWorld();
             _state.SetError(failure);
         }
     }
@@ -530,6 +545,12 @@ public sealed class MultiplayerController : IDisposable
 
     public void Disconnect()
     {
+        WorldSessionGeneration++;
+        CancelPendingHostSnapshot();
+        _pendingGuestSnapshot?.Work.Cancel();
+        _pendingGuestSnapshot = null;
+        _loadedGuestSnapshot = null;
+        _steamSnapshotSend = null;
         _world?.Reset();
         _transport?.Stop();
         _transport?.Dispose();
@@ -538,17 +559,19 @@ public sealed class MultiplayerController : IDisposable
         _relayTransport?.Dispose();
         _relayTransport = null;
         _hostSnapshot = null;
+        _hostJoinDeadline = 0;
+        _progressDeadline = 0;
         _worldSession = false;
         _guestReady = false;
-        _refreshLoading = false;
+        _retryConstructionRefresh = false;
+        _pendingConstructionRepairs.Clear();
         _initialLoadScheduled = false;
-        _refreshCapturing = false;
         _lastRefreshRequest = default;
-        _lastHostRefresh = default;
         _sharedWorldIdentity = null;
         _worldFailure = null;
         _joiningPeer = null;
         _readyPeers.Clear();
+        ResetCursorPresence();
         _deferredWorldMessages.Clear();
         _deferredWorldBytes = 0;
         _hostName = "Host";
@@ -557,6 +580,7 @@ public sealed class MultiplayerController : IDisposable
         _expectedHostSaveHash = string.Empty;
         _snapshotReceiver.Reset();
         _relayPlayerNames.Clear();
+        _worldPlayerNames.Clear();
         _liveSyncHost.Reset();
         _liveSyncClient.Reset();
         _snapshotHashes.Reset();
@@ -844,6 +868,12 @@ public sealed class MultiplayerController : IDisposable
             return;
         }
 
+        if (envelope.Type == ProtocolMessageType.CursorPresence)
+        {
+            if (_readyPeers.Contains(connectionId)) ReceiveRemoteCursor(envelope);
+            return;
+        }
+
         if (envelope.Type == ProtocolMessageType.PlayerIntent)
         {
             if (_worldSession && !_readyPeers.Contains(connectionId)) return;
@@ -865,8 +895,7 @@ public sealed class MultiplayerController : IDisposable
 
         if (_worldSession && envelope.Type == ProtocolMessageType.WorldRefreshRequest)
         {
-            if (envelope.Payload.Length == 0 && (DateTime.UtcNow - _lastHostRefresh).TotalSeconds >= 5)
-                RefreshWorldForPeer(connectionId);
+            if (envelope.Payload.Length == 0 && _readyPeers.Contains(connectionId)) RequestConstructionUpdate();
             return;
         }
 
@@ -932,10 +961,20 @@ public sealed class MultiplayerController : IDisposable
         if (_worldSession && _worldFailure != null) return;
         switch (envelope.Type)
         {
+            case ProtocolMessageType.WorldClock:
+                ReadWorldClock(envelope);
+                break;
+            case ProtocolMessageType.WorldConstruction:
+                ReadConstructionUpdate(envelope);
+                break;
+            case ProtocolMessageType.CursorPresence:
+                ReceiveRemoteCursor(envelope);
+                break;
             case ProtocolMessageType.HandshakeAccepted:
             {
                 var response = HandshakeResponse.FromPayload(envelope.Payload);
-                if (_worldSession && (_localPlayerId != 0 || !response.Accepted || !response.SnapshotRequired || response.AssignedPlayerId < 2))
+                if (_worldSession && (_localPlayerId != 0 || !response.Accepted || !response.SnapshotRequired ||
+                    response.AssignedPlayerId < 2 || response.HostSaveHash.Length != 64 || !response.HostSaveHash.All(Uri.IsHexDigit)))
                 {
                     FailWorld("The host sent an invalid world handshake.");
                     return;
@@ -945,6 +984,7 @@ public sealed class MultiplayerController : IDisposable
                 _expectedHostSaveHash = response.HostSaveHash;
                 if (_worldSession)
                 {
+                    _hostName = string.IsNullOrWhiteSpace(response.HostName) ? "Host" : response.HostName;
                     ExtendProgressDeadline();
                     _state.SetStatus(SessionStatus.Joining, "Receiving your friend’s sandbox…");
                     break;
@@ -970,11 +1010,9 @@ public sealed class MultiplayerController : IDisposable
                     var manifest = SnapshotManifest.FromPayload(envelope.Payload);
                     if (_worldSession)
                     {
-                        if (_localPlayerId == 0 || _refreshLoading || _initialLoadScheduled || _snapshotReceiver.Manifest != null ||
-                            (!_guestReady && !StringComparer.OrdinalIgnoreCase.Equals(manifest.Sha256, _expectedHostSaveHash)))
+                        if (_localPlayerId == 0 || _guestReady || _initialLoadScheduled || _snapshotReceiver.Manifest != null ||
+                            !StringComparer.OrdinalIgnoreCase.Equals(manifest.Sha256, _expectedHostSaveHash))
                             throw new InvalidDataException("Unexpected sandbox snapshot.");
-                        _refreshLoading = _guestReady;
-                        if (_refreshLoading) _expectedHostSaveHash = manifest.Sha256;
                     }
                     _snapshotReceiver.Begin(manifest);
                     if (_worldSession) ExtendProgressDeadline();
@@ -1014,7 +1052,7 @@ public sealed class MultiplayerController : IDisposable
                 break;
             }
             case ProtocolMessageType.AcceptedCommand:
-                if (_worldSession && (!_guestReady || _refreshLoading))
+                if (_worldSession && !CanSyncWorld)
                     DeferWorldMessage(envelope);
                 else
                     ApplyAcceptedCommand(envelope);
@@ -1043,7 +1081,7 @@ public sealed class MultiplayerController : IDisposable
     private void DeferWorldMessage(ProtocolEnvelope envelope)
     {
         if (_localPlayerId == 0) return;
-        if (_deferredWorldMessages.Count >= 2048 || envelope.Payload.Length > 4 * 1024 * 1024 - _deferredWorldBytes)
+        if (_deferredWorldMessages.Count >= MaxDeferredWorldMessages || envelope.Payload.Length > MaxDeferredWorldBytes - _deferredWorldBytes)
         {
             FailWorld("Too many changes arrived while loading the sandbox. Rejoin to catch up.");
             return;
@@ -1057,42 +1095,20 @@ public sealed class MultiplayerController : IDisposable
     {
         try
         {
-            var saveBytes = SnapshotService.Reassemble(package.Manifest, package.Chunks);
-            var actualHash = Hashing.Sha256Hex(saveBytes);
-            if (!StringComparer.OrdinalIgnoreCase.Equals(actualHash, _expectedHostSaveHash))
+            if (!StringComparer.OrdinalIgnoreCase.Equals(package.Manifest.Sha256, _expectedHostSaveHash))
             {
                 throw new InvalidDataException(
-                    $"Snapshot save hash {actualHash} does not match the hash announced during the handshake.");
+                    $"Snapshot save hash {package.Manifest.Sha256} does not match the hash announced during the handshake.");
             }
 
-            var report = new StateHashReport { SnapshotId = package.Manifest.SnapshotId, SaveHash = actualHash };
             if (_worldSession)
             {
-                var refreshing = _refreshLoading;
-                _initialLoadScheduled = !refreshing;
-                _state.SetStatus(SessionStatus.Joining, refreshing ? "Syncing the shared sandbox…" : "Opening your friend’s sandbox…");
-                ExtendProgressDeadline();
-                _world!.Load(saveBytes, () =>
-                {
-                    if (_world.WorldIdentity is not int identity)
-                    {
-                        FailWorld("The shared sandbox did not finish loading.");
-                        return;
-                    }
-
-                    _sharedWorldIdentity = identity;
-                    _guestReady = true;
-                    _refreshLoading = false;
-                    _initialLoadScheduled = false;
-                    _state.SetStatus(SessionStatus.Connected, "Playing in your friend’s world");
-                    while (_deferredWorldMessages.TryDequeue(out var pending)) ApplyAcceptedCommand(pending);
-                    _deferredWorldBytes = 0;
-                    SendSnapshotStateHash(report);
-                }, FailWorld, preserveView: refreshing);
+                StartSnapshotUnpacking(package);
                 return;
             }
 
-            SendSnapshotStateHash(report);
+            var saveBytes = SnapshotService.Reassemble(package.Manifest, package.Chunks);
+            SendSnapshotStateHash(new StateHashReport { SnapshotId = package.Manifest.SnapshotId, SaveHash = package.Manifest.Sha256 });
 
             var userFolder = OutlandersSaveLocator.FindUserFolder();
             if (userFolder == null)
@@ -1150,6 +1166,12 @@ public sealed class MultiplayerController : IDisposable
     {
         if (_hostSnapshot == null) return;
         _relayTransport?.SendToClient(connectionId, new ProtocolEnvelope(ProtocolMessageType.SnapshotManifest, NextSequence(), _hostSnapshot.Manifest.ToPayload()));
+        if (_relayTransport is SteamRelayTransport)
+        {
+            _steamSnapshotSend = new SnapshotSendCursor(connectionId, _hostSnapshot);
+            return;
+        }
+
         foreach (var chunk in _hostSnapshot.Chunks)
         {
             _relayTransport?.SendToClient(connectionId, new ProtocolEnvelope(ProtocolMessageType.SnapshotChunk, NextSequence(), chunk.ToPayload()));
@@ -1160,6 +1182,8 @@ public sealed class MultiplayerController : IDisposable
 
     private void CheckSnapshotStateHash(string senderId, ProtocolEnvelope envelope, Action resendSnapshot)
     {
+        if (_steamSnapshotSend?.ConnectionId == senderId) return;
+
         StateHashReport report;
         try
         {
@@ -1173,8 +1197,8 @@ public sealed class MultiplayerController : IDisposable
                     {
                         _joiningPeer = null;
                         _readyPeers.Add(senderId);
-                        _nextWorldSync = DateTime.UtcNow.AddSeconds(SyncIntervalSeconds);
                         UpdateHostPlayers();
+                        ConstructionUpdateRequested?.Invoke();
                     }
                     if (_worldSession && _readyPeers.Contains(senderId)) _hostSnapshot = null;
                     _log($"Client {senderId} verified snapshot {report.SnapshotId} with save hash {report.SaveHash}.");
@@ -1268,20 +1292,59 @@ public sealed class MultiplayerController : IDisposable
             }
         }
 
+        if (!ApplyCommand(command, reject)) return false;
         var accepted = new ProtocolEnvelope(ProtocolMessageType.AcceptedCommand, NextSequence(), command.ToPayload());
-        if (!ApplyAcceptedCommand(accepted, reject)) return false;
         BroadcastToPeers(accepted);
         return true;
     }
 
-    private bool ApplyAcceptedCommand(ProtocolEnvelope envelope, Action<string>? reject = null)
+    private void ApplyAcceptedCommand(ProtocolEnvelope envelope)
     {
-        if (!_liveSyncClient.TryAcceptCommand(envelope, out var command, out var rejection) || command == null)
+        if (!_liveSyncClient.TryAcceptCommand(envelope, out var command, out var rejection, out var alreadySeen) || command == null)
         {
             _log($"Ignored accepted command: {rejection}");
-            return false;
+            if (_worldSession && !alreadySeen) FailWorld("The host sent an invalid shared action. Rejoin to catch up.");
+            return;
         }
 
+        ApplyCommand(command, _worldSession ? error => HandleGuestCommandFailure(command, error) : null);
+    }
+
+    private void HandleGuestCommandFailure(CommandEnvelope command, string error)
+    {
+        try
+        {
+            var placements = command.CommandType switch
+            {
+                BuildPlacementIntent.CommandType => new[] { BuildPlacementIntent.FromJson(command.JsonPayload) },
+                BuildPlacementBatchIntent.CommandType => BuildPlacementBatchIntent.FromJson(command.JsonPayload).Placements,
+                _ => null
+            };
+            if (placements != null)
+            {
+                foreach (var placement in placements) _pendingConstructionRepairs.Add(BuildingAddress.From(placement));
+                _state.SetNotice(ConstructionCatchUpNotice);
+                if (!_initialLoadScheduled) _retryConstructionRefresh = !RequestWorldUpdates();
+                return;
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or System.Runtime.Serialization.SerializationException)
+        {
+            _log($"Couldn't recover the shared construction command: {ex.Message}");
+        }
+
+        if (command.CommandType is SitePriorityIntent.CommandType or RecycleIntent.CommandType or
+            WorkerSlotIntent.CommandType or SimulationClockState.SpeedCommandType)
+        {
+            _log("A shared action is waiting for the host's next state update.");
+            RequestConstructionRepair();
+            return;
+        }
+        FailWorld($"A shared action could not be applied. Rejoin to catch up. {error}");
+    }
+
+    private bool ApplyCommand(CommandEnvelope command, Action<string>? reject)
+    {
         foreach (var handler in ApplyingAcceptedCommand?.GetInvocationList() ?? Array.Empty<Delegate>())
         {
             var error = ((Func<CommandEnvelope, string?>)handler)(command);
@@ -1293,7 +1356,7 @@ public sealed class MultiplayerController : IDisposable
         }
 
         AcceptedCommandReceived?.Invoke(command);
-        _log($"Applied accepted command {command.CommandId} ({command.CommandType}) at tick {command.SimulationTick}.");
+        _log($"Applied accepted command {command.CommandId} ({command.CommandType}) from player {command.PlayerId} at tick {command.SimulationTick}.");
         return true;
     }
 
@@ -1365,6 +1428,7 @@ public sealed class MultiplayerController : IDisposable
     private void SendRelayRejection(string connectionId, string reason)
     {
         _relayTransport?.SendToClient(connectionId, RejectionEnvelope(reason));
+        if (_worldSession && _isHost && _readyPeers.Contains(connectionId)) RequestConstructionUpdate();
     }
 
     private ProtocolEnvelope RejectionEnvelope(string reason)

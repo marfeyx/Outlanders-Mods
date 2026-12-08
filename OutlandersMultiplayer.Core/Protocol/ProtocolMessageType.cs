@@ -13,5 +13,8 @@ public enum ProtocolMessageType : byte
     TextStatus = 9,
     DisconnectNotice = 10,
     SnapshotStateHash = 11,
-    WorldRefreshRequest = 12
+    WorldRefreshRequest = 12,
+    CursorPresence = 20,
+    WorldClock = 21,
+    WorldConstruction = 22
 }

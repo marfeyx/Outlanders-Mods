@@ -43,7 +43,7 @@ public static class ProtocolSerializer
         var type = (ProtocolMessageType)reader.ReadByte();
         var sequence = reader.ReadUInt32();
         var length = reader.ReadInt32();
-        if (length < 0 || length > stream.Length - stream.Position)
+        if (length < 0 || length != stream.Length - stream.Position)
         {
             throw new InvalidDataException("Packet payload length is invalid.");
         }

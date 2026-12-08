@@ -12,7 +12,8 @@ namespace OutlandersMultiplayer.Mod.Game;
 public sealed class SandboxWorldBridge
 {
     private const string CloudHarmonyId = "marfeyx.outlanders-multiplayer.guest-saves";
-    private static readonly TimeSpan LoadTimeout = TimeSpan.FromSeconds(75);
+    internal static readonly TimeSpan LoadTimeout = TimeSpan.FromMinutes(3);
+    private static readonly TimeSpan TransitionTimeout = TimeSpan.FromSeconds(75);
     private static readonly string[] SlotSuffixes = { "", ".meta", ".backup", ".meta.backup" };
     private static SandboxWorldBridge? _isolatingBridge;
     private readonly Action<string> _log;
@@ -22,7 +23,9 @@ public sealed class SandboxWorldBridge
     private PendingLoad? _load;
     private GuestSlot? _nativeGuestLoad;
     private bool _leaveRequested;
+    private bool _shuttingDown;
     private long _leaveAfter;
+    private long _nextCleanup;
     private bool _reportedCleanupFailure;
 
     public SandboxWorldBridge(Action<string> log) => _log = log;
@@ -70,15 +73,24 @@ public sealed class SandboxWorldBridge
 
     public void Load(byte[] snapshot, Action onReady, Action<string> onError, bool preserveView = false)
     {
-        Schedule(() =>
+        var waiting = Stopwatch.StartNew();
+        Schedule(OpenWhenReady, onError);
+
+        void OpenWhenReady()
         {
             try
             {
-                var api = TryBind() ?? throw new InvalidOperationException("Outlanders is still starting.");
-                var game = OutlandersGameApi.Singleton(api.GameType)
-                    ?? throw new InvalidOperationException("Wait for the Outlanders main menu before joining.");
-                if (api.Loading.GetValue(game) is true)
-                    throw new InvalidOperationException("Wait for Outlanders to finish loading, then join again.");
+                var api = TryBind();
+                var game = api == null ? null : OutlandersGameApi.Singleton(api.GameType);
+                if (_leaveRequested || api == null || game == null || api.Loading.GetValue(game) is true)
+                {
+                    // A snapshot can arrive while the game is still returning from the previous sandbox.
+                    if (waiting.Elapsed >= TransitionTimeout)
+                        throw new InvalidOperationException("Outlanders took too long to finish the previous screen transition.");
+                    Schedule(OpenWhenReady, onError);
+                    return;
+                }
+                BindAbandonedGuestLoad(api);
                 EnsureGuestIsolation(api);
                 var priorWorld = api.ReadSandbox(BoundGuestSlot()?.Level);
                 var camera = preserveView && priorWorld != null ? TryReadCamera(api) : null;
@@ -90,25 +102,28 @@ public sealed class SandboxWorldBridge
                     if (bookmark == null)
                         api.SaveMap.Invoke(game, null);
                 }
-                var slot = RegisterSnapshot(api, snapshot, bookmark ?? api.BookmarkProfile());
+                var slot = RegisterSnapshot(api, snapshot, ResolveGuestBookmark(bookmark ?? api.BookmarkProfile()));
                 var minimal = api.LoadMinimal.Invoke(null, new object[] { slot.Path })
                     ?? throw new InvalidDataException("Outlanders could not read the shared Sandbox save.");
                 if (api.IsSane.Invoke(minimal, null) is not true)
                     throw new InvalidDataException("The shared Sandbox save is invalid.");
                 var endless = api.GetEndlessData.Invoke(minimal, null)
                     ?? throw new InvalidDataException("The shared save has no Sandbox settings.");
-                _load = new PendingLoad(slot, priorWorld?.Identity, Stopwatch.StartNew(), camera, onReady, onError);
+                slot.PriorWorld = priorWorld;
+                slot.PriorEndlessData = api.ReadEndlessData(game);
+                _load = new PendingLoad(slot, Stopwatch.StartNew(), camera, onReady, onError);
                 _nativeGuestLoad = slot;
                 api.ContinueGuestLevel(game, endless, slot.Level);
+                _leaveRequested = false;
                 _log($"Opening multiplayer Sandbox copy {Path.GetFileName(slot.Path)}.");
             }
             catch (Exception error)
             {
                 _load = null;
-                _nativeGuestLoad = null;
+                if (_nativeGuestLoad != null) Leave();
                 onError("Couldn't open the shared Sandbox. " + OutlandersGameApi.ErrorMessage(error));
             }
-        }, onError);
+        }
     }
 
     public void Update()
@@ -124,9 +139,11 @@ public sealed class SandboxWorldBridge
             try { world = load.Slot.MapRequested ? _api?.ReadSandbox(load.Slot.Level) : null; }
             catch (Exception failure) { error = OutlandersGameApi.ErrorMessage(failure); }
 
-            if (world is { } loaded && loaded.Level == load.Slot.Level && loaded.Identity != load.PriorIdentity)
+            if (world is { } loaded && loaded.Level == load.Slot.Level && loaded.Identity != load.Slot.PriorWorld?.Identity)
             {
                 load.Slot.WorldIdentity = loaded.Identity;
+                load.Slot.PriorWorld = null;
+                load.Slot.PriorEndlessData = null;
                 _api!.CurrentLevel.SetValue(loaded.Game, loaded.Level);
                 _load = null;
                 _nativeGuestLoad = null;
@@ -136,14 +153,18 @@ public sealed class SandboxWorldBridge
             }
             else if (load.Elapsed.Elapsed >= LoadTimeout)
             {
-                _load = null;
-                _nativeGuestLoad = null;
+                Leave();
                 load.OnError(error ?? "Outlanders took too long to open the shared Sandbox.");
             }
         }
 
-        if (_guestSlots.Count != 0) RemoveUnusedGuestSlots();
-        if (_leaveRequested && Stopwatch.GetTimestamp() >= _leaveAfter) ReturnGuestToMenu();
+        var now = Stopwatch.GetTimestamp();
+        if (_guestSlots.Count != 0 && now >= _nextCleanup)
+        {
+            _nextCleanup = now + Stopwatch.Frequency / 2;
+            RemoveGuestSlots(keepActive: true);
+        }
+        if (_leaveRequested && now >= _leaveAfter) ReturnGuestToMenu();
     }
 
     public void Reset()
@@ -159,6 +180,15 @@ public sealed class SandboxWorldBridge
         _leaveAfter = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 4;
     }
 
+    internal void Shutdown()
+    {
+        if (_shuttingDown) return;
+        _shuttingDown = true;
+        Reset();
+        _leaveRequested = false;
+        if (_guestSlots.Count != 0) RemoveGuestSlots(keepActive: false);
+    }
+
     private void ReturnGuestToMenu()
     {
         if (_api == null)
@@ -172,20 +202,35 @@ public sealed class SandboxWorldBridge
             var game = OutlandersGameApi.Singleton(_api.GameType);
             if (game == null || _api.Loading.GetValue(game) is true) return;
             _leaveRequested = false;
-            var candidate = BoundGuestSlot() ?? _nativeGuestLoad;
-            if (candidate != null && _api.ReadSandbox(candidate.Level) is { } world)
+            BindAbandonedGuestLoad(_api);
+            if (BoundGuestSlot() is { } slot && _api.ReadSandbox(slot.Level) != null)
             {
-                candidate.WorldIdentity = world.Identity;
                 _api.ReturnToMenu(game);
                 _log("Returning guest Sandbox to the main menu.");
             }
-            _nativeGuestLoad = null;
         }
         catch (Exception error)
         {
             _leaveRequested = false;
             _log("Could not leave the guest Sandbox. " + OutlandersGameApi.ErrorMessage(error));
         }
+    }
+
+    private void BindAbandonedGuestLoad(Binding api)
+    {
+        var slot = _nativeGuestLoad;
+        _nativeGuestLoad = null;
+        if (slot == null) return;
+        if (api.ReadSandbox() is { } world)
+        {
+            if (slot.PriorWorld is { } prior && world.Identity == prior.Identity &&
+                (world.Level == prior.Level || world.Level == slot.Level))
+                api.RestoreWorldSelection(prior, slot.PriorEndlessData);
+            else if (slot.MapRequested && world.Level == slot.Level)
+                slot.WorldIdentity = world.Identity;
+        }
+        slot.PriorWorld = null;
+        slot.PriorEndlessData = null;
     }
 
     private void Schedule(Action operation, Action<string> onError)
@@ -203,6 +248,22 @@ public sealed class SandboxWorldBridge
         if (_api != null) return _api;
         var game = OutlandersGameApi.GameAssembly;
         return game == null ? null : _api = new Binding(game);
+    }
+
+    private ProfileBookmark ResolveGuestBookmark(ProfileBookmark bookmark)
+    {
+        var lastPlayed = bookmark.LastPlayed;
+        var lastSandbox = bookmark.LastSandboxPlayed;
+        // A new load can read the profile before cleanup removes the previous guest copy.
+        // Follow older copies to the local selection they replaced.
+        for (var index = _guestSlots.Count - 1; index >= 0; index--)
+        {
+            var prior = _guestSlots[index];
+            if (!StringComparer.Ordinal.Equals(prior.Profile.Id, bookmark.Id)) continue;
+            if (lastPlayed == prior.Level) lastPlayed = prior.Profile.LastPlayed;
+            if (lastSandbox == prior.Level) lastSandbox = prior.Profile.LastSandboxPlayed;
+        }
+        return bookmark with { LastPlayed = lastPlayed, LastSandboxPlayed = lastSandbox };
     }
 
     private GuestSlot RegisterSnapshot(Binding api, byte[] snapshot, ProfileBookmark profile)
@@ -243,26 +304,32 @@ public sealed class SandboxWorldBridge
         throw new IOException("No Sandbox slot is available for the temporary multiplayer copy.");
     }
 
-    private void RemoveUnusedGuestSlots()
+    private void RemoveGuestSlots(bool keepActive)
     {
         if (_api == null) return;
         try
         {
-            var game = OutlandersGameApi.Singleton(_api.GameType);
-            if (game == null) return;
-            var identity = _api.GetWorldIdentity();
-            var level = (int)_api.CurrentLevel.GetValue(game)!;
-            var menuVisible = _api.IsMainMenuVisible();
-
-            foreach (var slot in _guestSlots.ToArray())
+            int? identity = null;
+            int? level = null;
+            if (keepActive)
             {
-                if (ReferenceEquals(slot, _nativeGuestLoad) || (identity.HasValue && !menuVisible &&
-                    (slot.WorldIdentity == identity || (slot.WorldIdentity == null && slot.Level == level))))
+                var game = OutlandersGameApi.Singleton(_api.GameType);
+                if (game == null || _api.Loading.GetValue(game) is true) return;
+                identity = _api.IsMainMenuVisible() ? null : _api.GetWorldIdentity();
+                level = (int)_api.CurrentLevel.GetValue(game)!;
+            }
+
+            for (var i = _guestSlots.Count - 1; i >= 0; i--)
+            {
+                var slot = _guestSlots[i];
+                if (keepActive && (ReferenceEquals(slot, _nativeGuestLoad) || (identity.HasValue &&
+                    (slot.WorldIdentity == identity || (slot.WorldIdentity == null && slot.Level == level)))))
                     continue;
 
-                _api.RestoreProfile(slot.Profile, slot.Level);
+                if (!_api.RestoreProfile(slot.Profile, slot.Level)) continue;
                 foreach (var suffix in SlotSuffixes) File.Delete(slot.Path + suffix);
-                _guestSlots.Remove(slot);
+                // Preserve ownership on shutdown so a late native save cannot recreate the mirror.
+                if (keepActive) _guestSlots.RemoveAt(i);
                 _log($"Removed temporary Sandbox copy {Path.GetFileName(slot.Path)}.");
             }
             _reportedCleanupFailure = false;
@@ -325,19 +392,29 @@ public sealed class SandboxWorldBridge
     private static void LoadGuestMapPrefix(ref int __0)
     {
         var bridge = _isolatingBridge;
-        if (bridge?._nativeGuestLoad is not { } slot || bridge._api is not { } api) return;
+        if (bridge?._nativeGuestLoad is not { MapRequested: false } slot || bridge._shuttingDown ||
+            bridge._api is not { } api || !api.IsActiveProfile(slot.Profile) ||
+            OutlandersGameApi.Singleton(api.GameType) is not { } game || api.Loading.GetValue(game) is not true)
+            return;
         slot.MapRequested = true;
-        if (OutlandersGameApi.Singleton(api.GameType) is { } game && api.CurrentLevel.GetValue(game) is int current &&
-            current != slot.Level)
+        if (api.CurrentLevel.GetValue(game) is int current && current != slot.Level)
             api.CurrentLevel.SetValue(game, slot.Level);
         __0 = slot.Level;
     }
 
-    private static void SaveGuestMapPrefix(ref int __0)
+    private static bool SaveGuestMapPrefix(ref int __0)
     {
         var bridge = _isolatingBridge;
         var guest = bridge?._nativeGuestLoad is { MapRequested: true } pending ? pending : bridge?.BoundGuestSlot();
-        if (guest != null) __0 = guest.Level;
+        if (bridge?._api is not { } api) return true;
+        if (guest != null && api.IsActiveProfile(guest.Profile))
+        {
+            if (bridge._shuttingDown) return false;
+            __0 = guest.Level;
+        }
+        if (!bridge._shuttingDown) return true;
+        var level = __0;
+        return !bridge._guestSlots.Exists(slot => slot.Level == level && api.IsActiveProfile(slot.Profile));
     }
 
     private bool GuestSlotIsActive() => _nativeGuestLoad != null || BoundGuestSlot() != null;
@@ -382,10 +459,12 @@ public sealed class SandboxWorldBridge
     private sealed record ProfileBookmark(string Id, int LastPlayed, int LastSandboxPlayed);
     private sealed record GuestSlot(int Level, string Path, ProfileBookmark Profile)
     {
+        internal Sandbox? PriorWorld { get; set; }
+        internal object? PriorEndlessData { get; set; }
         internal int? WorldIdentity { get; set; }
         internal bool MapRequested { get; set; }
     }
-    private sealed record PendingLoad(GuestSlot Slot, int? PriorIdentity, Stopwatch Elapsed, object? Camera,
+    private sealed record PendingLoad(GuestSlot Slot, Stopwatch Elapsed, object? Camera,
         Action OnReady, Action<string> OnError);
     private sealed record Sandbox(object Game, int Level, int Identity);
 
@@ -493,6 +572,14 @@ public sealed class SandboxWorldBridge
             }
         }
 
+        internal object? ReadEndlessData(object game) => _endlessData.GetValue(game);
+
+        internal void RestoreWorldSelection(Sandbox prior, object? endless)
+        {
+            CurrentLevel.SetValue(prior.Game, prior.Level);
+            _endlessData.SetValue(prior.Game, endless);
+        }
+
         internal ProfileBookmark BookmarkProfile()
         {
             var profile = _saveGameCurrent.GetValue(null)
@@ -502,16 +589,28 @@ public sealed class SandboxWorldBridge
             return new ProfileBookmark(id, (int)_lastPlayed.GetValue(profile)!, (int)_lastSandboxPlayed.GetValue(profile)!);
         }
 
-        internal void RestoreProfile(ProfileBookmark bookmark, int guestLevel)
+        internal bool IsActiveProfile(ProfileBookmark bookmark) =>
+            StringComparer.Ordinal.Equals(_saveGameId.GetValue(null) as string, bookmark.Id);
+
+        internal bool RestoreProfile(ProfileBookmark bookmark, int guestLevel)
         {
-            if (!StringComparer.Ordinal.Equals(_saveGameId.GetValue(null) as string, bookmark.Id) ||
-                _saveGameCurrent.GetValue(null) is not { } profile)
-                return;
+            if (!IsActiveProfile(bookmark) || _saveGameCurrent.GetValue(null) is not { } profile) return false;
             var played = _lastPlayed.GetValue(profile) is int lastPlayed && lastPlayed == guestLevel;
             var sandbox = _lastSandboxPlayed.GetValue(profile) is int lastSandboxPlayed && lastSandboxPlayed == guestLevel;
-            if (played) _lastPlayed.SetValue(profile, bookmark.LastPlayed);
-            if (sandbox) _lastSandboxPlayed.SetValue(profile, bookmark.LastSandboxPlayed);
-            if (played || sandbox) _writeLocalProfile.Invoke(null, new[] { profile, bookmark.Id });
+            if (!played && !sandbox) return true;
+            try
+            {
+                if (played) _lastPlayed.SetValue(profile, bookmark.LastPlayed);
+                if (sandbox) _lastSandboxPlayed.SetValue(profile, bookmark.LastSandboxPlayed);
+                if (_writeLocalProfile.Invoke(null, new[] { profile, bookmark.Id }) is true) return true;
+                throw new IOException("Outlanders did not save the restored profile.");
+            }
+            catch
+            {
+                if (played) _lastPlayed.SetValue(profile, guestLevel);
+                if (sandbox) _lastSandboxPlayed.SetValue(profile, guestLevel);
+                throw;
+            }
         }
 
         internal Sandbox? ReadSandbox(int? expectedLevel = null)

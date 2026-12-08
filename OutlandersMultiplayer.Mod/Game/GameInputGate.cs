@@ -1,7 +1,7 @@
 using System;
-using System.Linq;
 using System.Reflection;
 using HarmonyLib;
+using OutlandersMultiplayer.Mod.Overlay;
 
 namespace OutlandersMultiplayer.Mod.Game;
 
@@ -9,81 +9,121 @@ internal sealed class GameInputGate : IDisposable
 {
     private static GameInputGate? _active;
     private readonly HarmonyLib.Harmony _harmony = new("marfeyx.outlanders-multiplayer.overlay");
+    private readonly Func<GuiRect?> _getPanelBounds;
     private readonly Action<string> _log;
-    private Type? _inputType;
-    private PropertyInfo? _disabled;
-    private object? _input;
-    private bool _previousDisabled;
-    private bool _held;
+    private PropertyInfo? _mousePosition;
+    private PropertyInfo? _screenHeight;
+    private FieldInfo? _mouseX;
+    private FieldInfo? _mouseY;
+    private PropertyInfo? _raycastPosition;
+    private FieldInfo? _raycastX;
+    private FieldInfo? _raycastY;
+    private MethodInfo? _clearRaycasts;
     private bool _inputError;
 
-    internal GameInputGate(Action<string> log)
+    internal GameInputGate(Func<GuiRect?> getPanelBounds, Action<string> log)
     {
+        _getPanelBounds = getPanelBounds;
         _log = log;
     }
+
+    internal bool PointerOverPanel => IsPointerOverPanel();
 
     internal void Install()
     {
         _active = this;
-        var prefix = new HarmonyMethod(typeof(GameInputGate).GetMethod(nameof(AllowGameUi), OutlandersGameApi.Static)!);
-        foreach (var name in new[] { "UnityEngine.EventSystems.EventSystem", "Il2CppRewired.Integration.UnityUI.RewiredEventSystem" })
+        if (OutlandersGameApi.GameAssembly is { } game)
         {
-            var type = AppDomain.CurrentDomain.GetAssemblies()
-                .Select(assembly => assembly.GetType(name, false))
-                .FirstOrDefault(candidate => candidate != null);
-            var update = type?.GetMethod("Update", OutlandersGameApi.Instance | BindingFlags.DeclaredOnly);
-            if (update == null) continue;
-            try
-            {
-                _harmony.Patch(update, prefix: prefix);
-            }
-            catch (Exception ex)
-            {
-                _log("Could not protect multiplayer panel input. " + OutlandersGameApi.ErrorMessage(ex));
-            }
+            var input = OutlandersGameApi.FindType(game, "InputController");
+            Patch(input?.GetMethod("PointerCanTap", OutlandersGameApi.Static), nameof(AllowPointerGesture));
+            Patch(input?.GetMethod("PointerCanDrag", OutlandersGameApi.Static), nameof(AllowPointerGesture));
+
+            var world = OutlandersGameApi.FindType(game, "WorldBehaviour");
+            Patch(world?.GetMethod("Tap", OutlandersGameApi.Instance), nameof(AllowWorldPointer));
+            Patch(world?.GetMethod("DragBegan", OutlandersGameApi.Instance), nameof(AllowWorldPointer));
         }
+
+        var eventSystem = Type.GetType("UnityEngine.EventSystems.EventSystem, UnityEngine.UI");
+        var raycast = eventSystem?.GetMethod("RaycastAll", OutlandersGameApi.Instance);
+        if (raycast == null) return;
+        var parameters = raycast.GetParameters();
+        _clearRaycasts = parameters[1].ParameterType.GetMethod("Clear", Type.EmptyTypes);
+        _raycastPosition = parameters[0].ParameterType.GetProperty("position");
+        _raycastX = _raycastPosition?.PropertyType.GetField("x");
+        _raycastY = _raycastPosition?.PropertyType.GetField("y");
+        if (_clearRaycasts != null && _raycastX != null && _raycastY != null)
+            Patch(raycast, nameof(AllowGameRaycast));
     }
 
-    internal void Update(bool open)
+    private bool IsPointerOverPanel(object? raycastEvent = null)
     {
-        _held = open;
-        if (!open && _input == null) return;
+        if (_inputError) return false;
         try
         {
-            if (!open)
-            {
-                _disabled?.SetValue(_input, _previousDisabled);
-                _input = null;
-                return;
-            }
-
-            if (_input != null) return;
-            var game = OutlandersGameApi.GameAssembly;
-            if (game == null) return;
-            _inputType ??= OutlandersGameApi.FindType(game, "InputController");
-            if (_inputType == null) return;
-            _disabled ??= _inputType.GetProperty("Disabled", OutlandersGameApi.Instance);
-            var current = OutlandersGameApi.Singleton(_inputType);
-            if (current == null || _disabled?.GetValue(current) is not bool disabled) return;
-            _disabled.SetValue(current, true);
-            _previousDisabled = disabled;
-            _input = current;
+            if (_getPanelBounds() is not { } bounds) return false;
+            if (_mousePosition == null) BindPointer();
+            var pointer = raycastEvent == null ? _mousePosition!.GetValue(null) : _raycastPosition!.GetValue(raycastEvent);
+            if (pointer == null) return false;
+            var xField = raycastEvent == null ? _mouseX : _raycastX;
+            var yField = raycastEvent == null ? _mouseY : _raycastY;
+            var x = (float)xField!.GetValue(pointer)!;
+            var y = (int)_screenHeight!.GetValue(null)! - (float)yField!.GetValue(pointer)!;
+            return bounds.Contains(x, y);
         }
-        catch (Exception ex)
+        catch (Exception error)
         {
-            _input = null;
-            if (_inputError) return;
-            _log("Could not suspend game controls while the multiplayer panel is open. " + OutlandersGameApi.ErrorMessage(ex));
             _inputError = true;
+            _log("Could not detect the pointer over the multiplayer panel. " + OutlandersGameApi.ErrorMessage(error));
+            return false;
         }
     }
 
     public void Dispose()
     {
-        Update(false);
         if (_active == this) _active = null;
         _harmony.UnpatchSelf();
     }
 
-    private static bool AllowGameUi() => _active?._held != true;
+    private void BindPointer()
+    {
+        var input = Type.GetType("UnityEngine.Input, UnityEngine.InputLegacyModule")
+            ?? throw new TypeLoadException("UnityEngine.Input");
+        var screen = Type.GetType("UnityEngine.Screen, UnityEngine.CoreModule")
+            ?? throw new TypeLoadException("UnityEngine.Screen");
+        _mousePosition = OutlandersGameApi.RequireProperty(input, "mousePosition", OutlandersGameApi.Static);
+        _screenHeight = OutlandersGameApi.RequireProperty(screen, "height", OutlandersGameApi.Static);
+        _mouseX = _mousePosition.PropertyType.GetField("x") ?? throw new MissingFieldException("Vector3", "x");
+        _mouseY = _mousePosition.PropertyType.GetField("y") ?? throw new MissingFieldException("Vector3", "y");
+    }
+
+    private void Patch(MethodInfo? method, string prefixName)
+    {
+        if (method == null) return;
+        var prefix = new HarmonyMethod(typeof(GameInputGate).GetMethod(prefixName, OutlandersGameApi.Static)!);
+        try
+        {
+            _harmony.Patch(method, prefix: prefix);
+        }
+        catch (Exception error)
+        {
+            _log("Could not protect multiplayer panel pointer actions. " + OutlandersGameApi.ErrorMessage(error));
+        }
+    }
+
+    private static bool AllowPointerGesture(ref bool __result)
+    {
+        if (_active?.PointerOverPanel != true) return true;
+        __result = false;
+        return false;
+    }
+
+    private static bool AllowWorldPointer() => _active?.PointerOverPanel != true;
+
+    private static bool AllowGameRaycast(object __0, object __1)
+    {
+        var gate = _active;
+        if (gate?.IsPointerOverPanel(__0) != true) return true;
+        gate._clearRaycasts!.Invoke(__1, null);
+        return false;
+    }
 }

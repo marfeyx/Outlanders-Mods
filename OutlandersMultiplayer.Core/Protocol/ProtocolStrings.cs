@@ -25,6 +25,8 @@ internal static class ProtocolStrings
             throw new InvalidDataException($"String length {length} exceeds limit {maxUtf8Bytes}.");
         }
 
-        return Encoding.UTF8.GetString(reader.ReadBytes(length));
+        var bytes = reader.ReadBytes(length);
+        if (bytes.Length != length) throw new EndOfStreamException("A protocol string is truncated.");
+        return Encoding.UTF8.GetString(bytes);
     }
 }

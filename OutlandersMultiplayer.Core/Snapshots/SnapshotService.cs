@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.Threading;
 using OutlandersMultiplayer.Core.Protocol;
 using OutlandersMultiplayer.Core.State;
 
@@ -9,9 +10,15 @@ namespace OutlandersMultiplayer.Core.Snapshots;
 
 public static class SnapshotService
 {
-    public static SnapshotPackage Create(string saveName, byte[] uncompressedSaveBytes, int chunkSize = ProtocolConstants.SnapshotChunkSize)
+    private const int BufferSize = 32 * 1024;
+
+    public static SnapshotPackage Create(string saveName, byte[] uncompressedSaveBytes, int chunkSize = ProtocolConstants.SnapshotChunkSize) =>
+        Create(saveName, uncompressedSaveBytes, chunkSize, CancellationToken.None);
+
+    public static SnapshotPackage Create(string saveName, byte[] uncompressedSaveBytes, int chunkSize, CancellationToken cancellationToken)
     {
         if (uncompressedSaveBytes == null) throw new ArgumentNullException(nameof(uncompressedSaveBytes));
+        cancellationToken.ThrowIfCancellationRequested();
         if (uncompressedSaveBytes.Length > SnapshotLimits.MaxUncompressedBytes)
         {
             throw new InvalidDataException(
@@ -25,7 +32,7 @@ public static class SnapshotService
                 $"Chunk size must be between 1 and {SnapshotLimits.MaxChunkBytes} bytes.");
         }
 
-        var compressed = Compress(uncompressedSaveBytes);
+        var compressed = Compress(uncompressedSaveBytes, cancellationToken);
         if (compressed.Length > SnapshotLimits.MaxCompressedBytes)
         {
             throw new InvalidDataException(
@@ -37,6 +44,7 @@ public static class SnapshotService
 
         for (var offset = 0; offset < compressed.Length; offset += chunkSize)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var length = Math.Min(chunkSize, compressed.Length - offset);
             var data = new byte[length];
             Buffer.BlockCopy(compressed, offset, data, 0, length);
@@ -55,20 +63,26 @@ public static class SnapshotService
         };
 
         manifest.Validate();
+        cancellationToken.ThrowIfCancellationRequested();
 
         return new SnapshotPackage(manifest, chunks);
     }
 
-    public static byte[] Reassemble(SnapshotManifest manifest, IEnumerable<SnapshotChunk> chunks)
+    public static byte[] Reassemble(SnapshotManifest manifest, IEnumerable<SnapshotChunk> chunks) =>
+        Reassemble(manifest, chunks, CancellationToken.None);
+
+    public static byte[] Reassemble(SnapshotManifest manifest, IEnumerable<SnapshotChunk> chunks, CancellationToken cancellationToken)
     {
         if (manifest == null) throw new ArgumentNullException(nameof(manifest));
         if (chunks == null) throw new ArgumentNullException(nameof(chunks));
+        cancellationToken.ThrowIfCancellationRequested();
         manifest.Validate();
 
         var ordered = new byte[manifest.ChunkCount][];
         long accumulatedBytes = 0;
         foreach (var chunk in chunks)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             ValidateChunk(manifest, chunk);
 
             if (ordered[chunk.Index] != null)
@@ -86,6 +100,7 @@ public static class SnapshotService
             ordered[chunk.Index] = chunk.Data;
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         if (accumulatedBytes != manifest.CompressedBytes)
         {
             throw new InvalidDataException("Snapshot chunks do not match the declared compressed size.");
@@ -94,6 +109,7 @@ public static class SnapshotService
         using var compressed = new MemoryStream(manifest.CompressedBytes);
         for (var i = 0; i < ordered.Length; i++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (ordered[i] == null)
             {
                 throw new InvalidDataException($"Snapshot chunk {i} is missing.");
@@ -103,8 +119,9 @@ public static class SnapshotService
         }
 
         compressed.Position = 0;
-        var saveBytes = Decompress(compressed, manifest.UncompressedBytes);
+        var saveBytes = Decompress(compressed, manifest.UncompressedBytes, cancellationToken);
         var actualHash = Hashing.Sha256Hex(saveBytes);
+        cancellationToken.ThrowIfCancellationRequested();
         if (!StringComparer.OrdinalIgnoreCase.Equals(actualHash, manifest.Sha256))
         {
             throw new InvalidDataException("Snapshot hash validation failed.");
@@ -140,18 +157,28 @@ public static class SnapshotService
         }
     }
 
-    private static byte[] Compress(byte[] bytes)
+    private static byte[] Compress(byte[] bytes, CancellationToken cancellationToken)
     {
         using var output = new MemoryStream();
         using (var gzip = new GZipStream(output, CompressionLevel.Fastest, leaveOpen: true))
         {
-            gzip.Write(bytes, 0, bytes.Length);
+            var offset = 0;
+            do
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var count = Math.Min(BufferSize, bytes.Length - offset);
+                gzip.Write(bytes, offset, count);
+                if (output.Length > SnapshotLimits.MaxCompressedBytes)
+                    throw new InvalidDataException($"Snapshot save exceeds the {SnapshotLimits.MaxCompressedBytes}-byte compressed limit.");
+                offset += count;
+            } while (offset < bytes.Length);
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         return output.ToArray();
     }
 
-    private static byte[] Decompress(Stream input, int expectedSize)
+    private static byte[] Decompress(Stream input, int expectedSize, CancellationToken cancellationToken)
     {
         if (input.Length > SnapshotLimits.MaxCompressedBytes)
         {
@@ -165,10 +192,11 @@ public static class SnapshotService
 
         using var gzip = new GZipStream(input, CompressionMode.Decompress);
         using var output = new MemoryStream(Math.Min(expectedSize, 1024 * 1024));
-        var buffer = new byte[32 * 1024];
+        var buffer = new byte[BufferSize];
         var totalBytes = 0;
         while (true)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var bytesRead = gzip.Read(buffer, 0, buffer.Length);
             if (bytesRead == 0)
             {

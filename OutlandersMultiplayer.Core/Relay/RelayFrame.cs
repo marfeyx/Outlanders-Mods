@@ -49,7 +49,7 @@ public sealed class RelayFrame
         using var payloadReader = new BinaryReader(payload, Encoding.UTF8, leaveOpen: false);
         var type = (RelayFrameType)payloadReader.ReadByte();
         var payloadLength = payloadReader.ReadInt32();
-        if (payloadLength < 0 || payloadLength > payload.Length - payload.Position)
+        if (payloadLength < 0 || payloadLength != payload.Length - payload.Position)
         {
             throw new InvalidDataException("Relay payload length is invalid.");
         }

@@ -10,6 +10,7 @@ public sealed class HandshakeResponse
     public uint AssignedPlayerId { get; set; }
     public string HostSaveHash { get; set; } = string.Empty;
     public bool SnapshotRequired { get; set; }
+    public string HostName { get; set; } = string.Empty;
 
     public byte[] ToPayload()
     {
@@ -20,6 +21,7 @@ public sealed class HandshakeResponse
         ProtocolStrings.WriteBounded(writer, Reason, 512);
         ProtocolStrings.WriteBounded(writer, HostSaveHash, 128);
         writer.Write(SnapshotRequired);
+        ProtocolStrings.WriteBounded(writer, HostName, ProtocolConstants.MaxPlayerNameBytes);
         writer.Flush();
         return stream.ToArray();
     }
@@ -39,6 +41,8 @@ public sealed class HandshakeResponse
         {
             response.HostSaveHash = ProtocolStrings.ReadBounded(reader, 128);
             response.SnapshotRequired = reader.ReadBoolean();
+            if (stream.Position < stream.Length)
+                response.HostName = ProtocolStrings.ReadBounded(reader, ProtocolConstants.MaxPlayerNameBytes);
         }
 
         return response;

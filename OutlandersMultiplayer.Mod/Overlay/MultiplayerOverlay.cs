@@ -1,9 +1,13 @@
 using System;
+using OutlandersMultiplayer.Core.Relay;
+using OutlandersMultiplayer.Core.Session;
 
 namespace OutlandersMultiplayer.Mod.Overlay;
 
 internal sealed class MultiplayerOverlay
 {
+    private const long FeedbackDurationMs = 6000;
+    private const long CopyConfirmationMs = 2000;
     private static readonly GuiTint Panel = new(0.10f, 0.16f, 0.15f, 0.98f);
     private static readonly GuiTint Edge = new(0.25f, 0.36f, 0.31f);
     private static readonly GuiTint Surface = new(0.15f, 0.23f, 0.20f);
@@ -14,6 +18,7 @@ internal sealed class MultiplayerOverlay
     private static readonly GuiTint Alert = new(1f, 0.72f, 0.63f);
 
     private readonly MultiplayerController _controller;
+    private readonly Func<string, string> _pasteJoinCode;
     private ReflectionGui? _gui;
     private object _title = null!;
     private object _label = null!;
@@ -25,24 +30,50 @@ internal sealed class MultiplayerOverlay
     private object _field = null!;
     private object _disabled = null!;
     private bool _visible;
-    private bool _copied;
     private string _joinCode = string.Empty;
+    private string _copiedCode = string.Empty;
+    private long _copiedUntil;
+    private long _feedbackRevision;
+    private long _feedbackUntil;
+    private string _toast = string.Empty;
 
     public MultiplayerOverlay(MultiplayerController controller)
     {
         _controller = controller;
+        _pasteJoinCode = PasteJoinCode;
     }
 
-    public bool IsOpen => _visible;
+    internal void Update()
+    {
+        var now = Environment.TickCount64;
+        var revision = _controller.State.FeedbackRevision;
+        if (_feedbackRevision != revision)
+        {
+            _feedbackRevision = revision;
+            _feedbackUntil = now + FeedbackDurationMs;
+        }
+        _toast = now < _feedbackUntil ? FeedbackText : string.Empty;
+    }
+
+    private string FeedbackText => _controller.State.LastError.Length > 0
+        ? _controller.State.LastError
+        : _controller.State.Notice;
+
+    internal GuiRect? PointerBounds
+    {
+        get
+        {
+            if (_gui == null) return null;
+            if (!_visible) return LauncherBounds(_gui.Width);
+            var hasError = FeedbackText.Length > 0;
+            return PanelBounds(_gui.Width, _controller.HasSession, _controller.WorldCode.Length > 0, hasError);
+        }
+    }
 
     public void Draw()
     {
         if (_gui == null) InitializeStyles();
         var gui = _gui!;
-        var width = Math.Min(408f, gui.Width - 32f);
-        var left = gui.Width - width - 16f;
-        const float top = 16f;
-
         if (gui.KeyDown("F8"))
         {
             _visible = !_visible;
@@ -50,9 +81,14 @@ internal sealed class MultiplayerOverlay
         }
         if (!_visible)
         {
-            var launcher = new GuiRect(gui.Width - 164, top, 148, 38);
-            if (DrawButton(launcher, "Multiplayer")) _visible = true;
+            var launcher = LauncherBounds(gui.Width);
+            var label = _controller.HasSession && !_controller.IsHost && _controller.State.Status == SessionStatus.Joining
+                ? "Joining…"
+                : "Multiplayer";
+            if (DrawButton(launcher, label)) _visible = true;
             gui.ConsumePointer(launcher);
+            if (!_visible && _toast.Length > 0)
+                DrawFeedback(gui, _toast);
             return;
         }
 
@@ -60,10 +96,10 @@ internal sealed class MultiplayerOverlay
         var active = _controller.HasSession;
         var code = _controller.WorldCode;
         var inWorld = _controller.IsWorldGuest || code.Length > 0;
-        var error = state.LastError.Length > 0 ? state.LastError : state.Notice;
+        var error = FeedbackText;
         var hasError = error.Length > 0;
-        var height = active ? (code.Length > 0 ? 250 : 198) : (hasError ? 370 : 317);
-        var panel = new GuiRect(left, top, width, height);
+        var panel = PanelBounds(gui.Width, active, code.Length > 0, hasError);
+        var (left, top, width, height) = panel;
         var x = left + 20;
         var inner = width - 40;
 
@@ -72,7 +108,7 @@ internal sealed class MultiplayerOverlay
         gui.Fill(new GuiRect(left + 1, top + 1, width - 2, height - 2), Panel);
         gui.Fill(new GuiRect(left + 1, top + 1, width - 2, 3), Accent);
         gui.Label(new GuiRect(x, top + 16, inner - 80, 40), "Multiplayer", _title);
-        if (DrawButton(new GuiRect(left + width - 79, top + 19, 59, 32), "Close") || gui.KeyDown("Escape"))
+        if (DrawButton(new GuiRect(left + width - 79, top + 19, 59, 32), "Close"))
         {
             _visible = false;
             gui.ClearFocus();
@@ -80,7 +116,6 @@ internal sealed class MultiplayerOverlay
 
         if (!active)
         {
-            _copied = false;
             gui.Label(new GuiRect(x, top + 57, inner, 44),
                 _controller.CanHostWorld ? "Share the sandbox you’re playing." : "Open a sandbox before hosting.", _muted);
             if (DrawButton(new GuiRect(x, top + 105, inner, 43), "Host World", primary: true, enabled: _controller.CanHostWorld))
@@ -92,18 +127,18 @@ internal sealed class MultiplayerOverlay
             gui.Label(new GuiRect(x, top + 177, inner, 22), "Friend’s world code", _label);
             var field = new GuiRect(x, top + 206, inner - 77, 40);
             gui.Fill(field, Surface);
-            _joinCode = gui.EditCode(field, _joinCode, _field, _muted);
+            var submit = gui.KeyDown("Return", requireTextFocus: true) ||
+                gui.KeyDown("KeypadEnter", requireTextFocus: true);
+            _joinCode = gui.EditCode(field, _joinCode, _field, _muted, _pasteJoinCode);
             if (DrawButton(new GuiRect(x + inner - 69, top + 206, 69, 40), "Paste"))
-            {
-                var clipboard = gui.Clipboard.Trim();
-                _joinCode = clipboard.Length > 64 ? clipboard[..64] : clipboard;
-            }
+                _joinCode = PasteJoinCode(_joinCode);
 
             var canJoin = !string.IsNullOrWhiteSpace(_joinCode);
             if (DrawButton(new GuiRect(x, top + 255, inner, 43), "Join World", enabled: canJoin)
-                || (canJoin && gui.KeyDown("Return", requireTextFocus: true)))
+                || (canJoin && submit))
             {
                 _controller.JoinWorld(_joinCode);
+                if (_controller.HasSession) gui.ClearFocus();
             }
         }
         else if (code.Length > 0)
@@ -112,19 +147,28 @@ internal sealed class MultiplayerOverlay
             var codeRect = new GuiRect(x, top + 86, inner - 105, 42);
             gui.Fill(codeRect, Surface);
             gui.Label(codeRect, code, _codeStyle);
-            if (DrawButton(new GuiRect(x + inner - 97, top + 86, 97, 42), _copied ? "Copied" : "Copy Code", primary: true))
+            var copied = code == _copiedCode && Environment.TickCount64 < _copiedUntil;
+            if (DrawButton(new GuiRect(x + inner - 97, top + 86, 97, 42), copied ? "Copied" : "Copy Code", primary: true))
             {
                 gui.Clipboard = code;
-                _copied = true;
+                _copiedCode = code;
+                _copiedUntil = Environment.TickCount64 + CopyConfirmationMs;
             }
         }
 
-        var status = hasError ? error : active ? state.StatusText : string.Empty;
-        if (status.Length > 0)
+        if (active)
         {
-            var statusY = active ? (code.Length > 0 ? 137 : 64) : 300;
-            gui.Label(new GuiRect(x, top + statusY, inner, 60), status, hasError ? _error : _muted);
+            var statusY = top + (code.Length > 0 ? 137 : 64);
+            if (state.LastError.Length == 0)
+            {
+                gui.Label(new GuiRect(x, statusY, inner, 38), state.StatusText, _muted);
+                statusY += 38;
+            }
+            if (hasError)
+                gui.Label(new GuiRect(x, statusY, inner, 60), error, _error);
         }
+        else if (hasError)
+            gui.Label(new GuiRect(x, top + 300, inner, 60), error, _error);
 
         if (active)
         {
@@ -139,6 +183,38 @@ internal sealed class MultiplayerOverlay
         }
 
         gui.ConsumePointer(panel);
+    }
+
+    private string PasteJoinCode(string current)
+    {
+        if (SteamInviteCode.TryReadPastedCode(_gui!.Clipboard, out var code))
+        {
+            _controller.State.SetStatus(SessionStatus.Offline, "Offline");
+            return code;
+        }
+
+        _controller.State.SetError("Copy a single Outlanders world code, then try pasting again.");
+        return current;
+    }
+
+    private void DrawFeedback(ReflectionGui gui, string message)
+    {
+        var width = Math.Min(408f, gui.Width - 32f);
+        var left = gui.Width - width - 16f;
+        const float top = 62f;
+        const float height = 72f;
+        gui.Fill(new GuiRect(left, top, width, height), Panel);
+        gui.Fill(new GuiRect(left, top, 3, height), Alert);
+        gui.Label(new GuiRect(left + 13, top + 4, width - 25, height - 8), message, _error);
+    }
+
+    private static GuiRect LauncherBounds(int width) => new(width - 164, 16, 148, 38);
+
+    private static GuiRect PanelBounds(int screenWidth, bool active, bool sharing, bool hasError)
+    {
+        var width = Math.Min(408f, screenWidth - 32f);
+        var height = active ? (sharing ? 250 : 198) + (hasError ? 38 : 0) : (hasError ? 370 : 317);
+        return new GuiRect(screenWidth - width - 16f, 16, width, height);
     }
 
     private void InitializeStyles()

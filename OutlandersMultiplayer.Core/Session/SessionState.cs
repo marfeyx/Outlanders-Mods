@@ -11,6 +11,7 @@ public sealed class SessionState
     public SessionStatus Status { get; private set; } = SessionStatus.Offline;
     public string LastError { get; private set; } = string.Empty;
     public string Notice { get; private set; } = string.Empty;
+    public long FeedbackRevision { get; private set; }
     public string StatusText { get; private set; } = "Offline";
     public string RequiredAction { get; private set; } = string.Empty;
     public int PingMilliseconds { get; private set; }
@@ -46,6 +47,7 @@ public sealed class SessionState
         {
             Status = SessionStatus.Error;
             LastError = error ?? string.Empty;
+            FeedbackRevision++;
             StatusText = "Error";
             RequiredAction = string.Empty;
         }
@@ -56,6 +58,7 @@ public sealed class SessionState
         lock (_sync)
         {
             Notice = message ?? string.Empty;
+            if (Notice.Length > 0) FeedbackRevision++;
         }
     }
 

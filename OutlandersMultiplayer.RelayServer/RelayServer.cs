@@ -91,6 +91,7 @@ public sealed class RelayServer
     {
         Interlocked.Increment(ref _activeConnectionCount);
         RelayConnection? connection = null;
+        RelayRoom? joinedRoom = null;
         try
         {
             Stream stream = tcpClient.GetStream();
@@ -123,10 +124,8 @@ public sealed class RelayServer
 
             connection.PlayerName = join.PlayerName;
             connection.Role = join.Role;
-            connection.RoomCode = roomCode;
-
-            var room = _rooms.GetOrAdd(roomCode, code => new RelayRoom(code));
-            if (!room.TryJoin(connection, join, out var rejection))
+            joinedRoom = JoinRoom(roomCode, connection, join, out var rejection);
+            if (joinedRoom == null)
             {
                 connection.Send(RelayFrame.Rejected(rejection));
                 return;
@@ -144,7 +143,7 @@ public sealed class RelayServer
                     "client frame");
                 if (frame.Type is RelayFrameType.Protocol or RelayFrameType.RoutedProtocol)
                 {
-                    room.Forward(connection, frame);
+                    joinedRoom.Forward(connection, frame);
                 }
             }
         }
@@ -171,14 +170,15 @@ public sealed class RelayServer
         }
         finally
         {
-            if (connection != null &&
-                !string.IsNullOrEmpty(connection.RoomCode) &&
-                _rooms.TryGetValue(connection.RoomCode, out var room))
+            if (connection != null && joinedRoom != null)
             {
-                room.Leave(connection);
-                if (room.IsEmpty)
+                var displaced = joinedRoom.Leave(connection);
+                RemoveRoomIfEmpty(joinedRoom);
+                foreach (var guest in displaced)
                 {
-                    _rooms.TryRemove(connection.RoomCode, out _);
+                    try { guest.Send(RelayFrame.Rejected("Host disconnected.")); }
+                    catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException) { }
+                    finally { guest.Dispose(); }
                 }
             }
 
@@ -189,6 +189,25 @@ public sealed class RelayServer
             }
             Interlocked.Decrement(ref _activeConnectionCount);
         }
+    }
+
+    private RelayRoom? JoinRoom(string code, RelayConnection connection, RelayJoinRequest request, out string rejection)
+    {
+        while (true)
+        {
+            var room = _rooms.GetOrAdd(code, static name => new RelayRoom(name));
+            var result = room.TryJoin(connection, request, out rejection);
+            if (result == RoomJoinResult.Joined) return room;
+
+            RemoveRoomIfEmpty(room);
+            if (result == RoomJoinResult.Rejected) return null;
+        }
+    }
+
+    private void RemoveRoomIfEmpty(RelayRoom room)
+    {
+        if (room.TryRetireIfEmpty())
+            _rooms.TryRemove(new KeyValuePair<string, RelayRoom>(room.Code, room));
     }
 
     private async Task AuthenticateClientAsync(SslStream tlsStream, CancellationToken cancellationToken)
@@ -288,12 +307,20 @@ internal static class RelayFrameReader
     }
 }
 
+internal enum RoomJoinResult
+{
+    Joined,
+    Rejected,
+    Retired
+}
+
 internal sealed class RelayRoom
 {
     private readonly object _sync = new();
     private readonly Dictionary<string, RelayConnection> _clients = new(StringComparer.Ordinal);
     private RelayConnection? _host;
     private string _sessionKey = string.Empty;
+    private bool _retired;
 
     public RelayRoom(string code)
     {
@@ -302,50 +329,51 @@ internal sealed class RelayRoom
 
     public string Code { get; }
 
-    public bool IsEmpty
-    {
-        get
-        {
-            lock (_sync)
-            {
-                return _host == null && _clients.Count == 0;
-            }
-        }
-    }
-
-    public bool TryJoin(RelayConnection connection, RelayJoinRequest join, out string rejection)
+    public bool TryRetireIfEmpty()
     {
         lock (_sync)
         {
+            // A join that already obtained this reference must retry once it is retired.
+            if (_host != null || _clients.Count != 0) return false;
+            _retired = true;
+            return true;
+        }
+    }
+
+    public RoomJoinResult TryJoin(RelayConnection connection, RelayJoinRequest join, out string rejection)
+    {
+        lock (_sync)
+        {
+            rejection = string.Empty;
+            if (_retired) return RoomJoinResult.Retired;
+
             if (join.Role == RelayRole.Host)
             {
                 if (_host != null)
                 {
                     rejection = "Room already has a host.";
-                    return false;
+                    return RoomJoinResult.Rejected;
                 }
 
                 _host = connection;
                 _sessionKey = join.SessionKey ?? string.Empty;
-                rejection = string.Empty;
-                return true;
+                return RoomJoinResult.Joined;
             }
 
             if (_host == null)
             {
                 rejection = "Room host is not connected yet.";
-                return false;
+                return RoomJoinResult.Rejected;
             }
 
             if (_sessionKey != (join.SessionKey ?? string.Empty))
             {
                 rejection = "Session key is incorrect.";
-                return false;
+                return RoomJoinResult.Rejected;
             }
 
             _clients.Add(connection.ConnectionId, connection);
-            rejection = string.Empty;
-            return true;
+            return RoomJoinResult.Joined;
         }
     }
 
@@ -365,7 +393,7 @@ internal sealed class RelayRoom
                     }
                 }
             }
-            else
+            else if (_clients.ContainsKey(sender.ConnectionId))
             {
                 if (frame.Type != RelayFrameType.Protocol)
                 {
@@ -378,25 +406,20 @@ internal sealed class RelayRoom
         }
     }
 
-    public void Leave(RelayConnection connection)
+    public RelayConnection[] Leave(RelayConnection connection)
     {
         lock (_sync)
         {
             if (connection == _host)
             {
                 _host = null;
-                foreach (var client in _clients.Values.ToArray())
-                {
-                    client.Send(RelayFrame.Rejected("Host disconnected."));
-                    client.Dispose();
-                }
-
+                var displaced = _clients.Values.ToArray();
                 _clients.Clear();
+                return displaced;
             }
-            else
-            {
-                _clients.Remove(connection.ConnectionId);
-            }
+
+            _clients.Remove(connection.ConnectionId);
+            return Array.Empty<RelayConnection>();
         }
     }
 }
@@ -417,7 +440,6 @@ internal sealed class RelayConnection : IDisposable
     public string ConnectionId { get; } = Guid.NewGuid().ToString("N");
     public RelayRole Role { get; set; }
     public string PlayerName { get; set; } = string.Empty;
-    public string RoomCode { get; set; } = string.Empty;
     public bool IsConnected => _client.Connected;
 
     public void Send(RelayFrame frame)

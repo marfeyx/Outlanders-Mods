@@ -23,6 +23,7 @@ public sealed class SteamRelayTransport : IRelayTransport
     private const int SessionClosed = 1001;
     private const int SessionFull = 1002;
     private const int InvitationRejected = 1003;
+    private const int JoinExpired = 1004;
     private const int InvalidPacket = 2001;
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(25);
     private static readonly TimeSpan InviteTimeout = TimeSpan.FromSeconds(12);
@@ -210,19 +211,24 @@ public sealed class SteamRelayTransport : IRelayTransport
         {
             foreach (var peer in _peers.Values.ToArray())
             {
-                if (peer.Admitted) Enqueue(peer, bytes);
+                if (peer.Admitted) Enqueue(peer, envelope.Type, bytes);
             }
         }
         else if (_host != null)
         {
-            Enqueue(_host, bytes);
+            Enqueue(_host, envelope.Type, bytes);
         }
     }
 
+    internal bool HasConstructionQueueCapacity(string connectionId) =>
+        GetGuestQueuedBytes(connectionId) is < 128 * 1024;
+
+    internal int? GetGuestQueuedBytes(string connectionId) =>
+        FindGuest(connectionId) is { Admitted: true, Connected: true, CloseReason: 0 } peer ? peer.Outgoing.QueuedBytes : null;
+
     public void SendToClient(string connectionId, ProtocolEnvelope envelope)
     {
-        if (!_hosting || !uint.TryParse(connectionId, NumberStyles.None, CultureInfo.InvariantCulture, out var handle)
-            || !_peers.TryGetValue(handle, out var peer)) return;
+        if (FindGuest(connectionId) is not { } peer) return;
 
         if (envelope.Type == ProtocolMessageType.HandshakeAccepted) peer.Admitted = true;
         if (envelope.Type == ProtocolMessageType.HandshakeRejected)
@@ -232,9 +238,33 @@ public sealed class SteamRelayTransport : IRelayTransport
 
         if (peer.Admitted || peer.RejectionSentAt != 0)
         {
-            Enqueue(peer, ProtocolSerializer.Pack(envelope));
+            Enqueue(peer, envelope.Type, ProtocolSerializer.Pack(envelope));
         }
     }
+
+    internal void SendCursor(ProtocolEnvelope envelope, string? connectionId)
+    {
+        if (!IsRunning) return;
+        var peer = _hosting ? FindGuest(connectionId) : _host;
+        if (_hosting && peer?.Admitted != true) return;
+
+        if (peer == null || !peer.Connected || peer.CloseReason != 0) return;
+        // Let Steam drop samples when the wire is congested. A reliable update
+        // waiting for the next game poll can share a frame with a cursor sample.
+        var bytes = ProtocolSerializer.Pack(envelope);
+        _ = Api.Send(_sockets, peer.Handle, bytes, (uint)bytes.Length, Api.SendUnreliableNoDelay, IntPtr.Zero);
+    }
+
+    internal bool HasQueuedSnapshotPackets(string connectionId) => FindGuest(connectionId)?.Outgoing.HasSnapshotPackets == true;
+
+    internal void ExpireJoin(string connectionId)
+    {
+        if (FindGuest(connectionId) is { CloseReason: 0 } peer) peer.CloseReason = JoinExpired;
+    }
+
+    private Peer? FindGuest(string? connectionId) =>
+        _hosting && uint.TryParse(connectionId, NumberStyles.None, CultureInfo.InvariantCulture, out var handle)
+            && _peers.TryGetValue(handle, out var peer) ? peer : null;
 
     public void Stop()
     {
@@ -300,12 +330,17 @@ public sealed class SteamRelayTransport : IRelayTransport
                 break;
             case Api.ConnectionState.ClosedByPeer:
             case Api.ConnectionState.ProblemDetectedLocally:
+                StatusReceived?.Invoke($"Steam peer disconnected ({change.State}, reason {change.EndReason}).");
                 if (ReferenceEquals(peer, _host))
                 {
                     var failedToConnect = IsConnecting;
+                    var invitationRejection = change.State == Api.ConnectionState.ClosedByPeer && change.EndReason == InvitationRejected
+                        ? ReadFinalInvitationRejection(peer)
+                        : null;
                     Stop();
                     if (change.EndReason == SessionFull) Rejected?.Invoke("That world is full.");
-                    else if (change.EndReason == InvitationRejected) Rejected?.Invoke("That world code is no longer valid. Ask the host for their current code.");
+                    else if (change.EndReason == InvitationRejected) Rejected?.Invoke(invitationRejection ?? "That world code is no longer valid. Ask the host for their current code.");
+                    else if (change.EndReason == JoinExpired) Rejected?.Invoke("The sandbox took too long to load. Try joining again.");
                     else if (failedToConnect) ConnectionFailed?.Invoke("Couldn't reach the world. Ask your friend to check that they're still hosting.");
                     else Disconnected?.Invoke("The connection to the host ended.");
                 }
@@ -321,26 +356,16 @@ public sealed class SteamRelayTransport : IRelayTransport
     {
         for (var i = 0; i < MessagesPerPoll && _peers.ContainsKey(peer.Handle); i++)
         {
-            if (Api.Receive(_sockets, peer.Handle, out var message, 1) <= 0) return;
-
-            ProtocolEnvelope envelope;
+            ProtocolEnvelope? envelope;
             try
             {
-                var header = Marshal.PtrToStructure<Api.MessageHeader>(message);
-                var limit = _hosting && !peer.Admitted ? 4096 : Api.MaxMessageBytes;
-                if (header.Size <= 0 || header.Size > limit) throw new InvalidDataException("Invalid Steam multiplayer message size.");
-                var bytes = new byte[header.Size];
-                Marshal.Copy(header.Data, bytes, 0, bytes.Length);
-                envelope = ProtocolSerializer.Unpack(bytes);
+                envelope = ReadEnvelope(peer);
+                if (envelope == null) return;
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException)
             {
                 Remove(peer, InvalidPacket);
                 return;
-            }
-            finally
-            {
-                Api.ReleaseMessage(message);
             }
 
             if (_hosting)
@@ -366,17 +391,59 @@ public sealed class SteamRelayTransport : IRelayTransport
         }
     }
 
-    private void Enqueue(Peer peer, byte[] bytes)
+    private string? ReadFinalInvitationRejection(Peer peer)
+    {
+        // A reliable rejection and its close callback can reach the same game poll.
+        // Steam discards unread messages when we release the connection handle.
+        try
+        {
+            for (var i = 0; i < MessagesPerPoll; i++)
+            {
+                var envelope = ReadEnvelope(peer);
+                if (envelope == null) break;
+                if (envelope.Type != ProtocolMessageType.HandshakeRejected) continue;
+
+                var rejection = HandshakeResponse.FromPayload(envelope.Payload);
+                if (!rejection.Accepted && !string.IsNullOrWhiteSpace(rejection.Reason)) return rejection.Reason;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException)
+        {
+            // The close reason can still provide a useful fallback.
+        }
+
+        return null;
+    }
+
+    private ProtocolEnvelope? ReadEnvelope(Peer peer)
+    {
+        if (Api.Receive(_sockets, peer.Handle, out var message, 1) <= 0) return null;
+
+        try
+        {
+            var header = Marshal.PtrToStructure<Api.MessageHeader>(message);
+            var limit = _hosting && !peer.Admitted ? 4096 : Api.MaxMessageBytes;
+            if (header.Size <= 0 || header.Size > limit) throw new InvalidDataException("Invalid Steam multiplayer message size.");
+            var bytes = new byte[header.Size];
+            Marshal.Copy(header.Data, bytes, 0, bytes.Length);
+            return ProtocolSerializer.Unpack(bytes);
+        }
+        finally
+        {
+            Api.ReleaseMessage(message);
+        }
+    }
+
+    private void Enqueue(Peer peer, ProtocolMessageType type, byte[] bytes)
     {
         if (peer.CloseReason != 0) return;
-        if (bytes.Length > Api.MaxMessageBytes || peer.QueuedBytes > MaxQueuedBytes - bytes.Length)
+        if (bytes.Length > Api.MaxMessageBytes || peer.Outgoing.QueuedBytes > MaxQueuedBytes - bytes.Length)
         {
             peer.CloseReason = InvalidPacket;
             return;
         }
 
-        peer.Outgoing.Enqueue(bytes);
-        peer.QueuedBytes += bytes.Length;
+        peer.Outgoing.Enqueue(type, bytes);
     }
 
     private void Flush(Peer peer)
@@ -391,8 +458,7 @@ public sealed class SteamRelayTransport : IRelayTransport
                 return;
             }
 
-            peer.Outgoing.Dequeue();
-            peer.QueuedBytes -= bytes.Length;
+            peer.Outgoing.MarkSent();
         }
 
         // Give the guest time to read a detailed version or invite rejection before closing.
@@ -462,8 +528,7 @@ public sealed class SteamRelayTransport : IRelayTransport
         public bool HandshakeSeen => InviteReceivedAt != 0;
         public long InviteReceivedAt { get; set; }
         public long RejectionSentAt { get; set; }
-        public int QueuedBytes { get; set; }
         public int CloseReason { get; set; }
-        public Queue<byte[]> Outgoing { get; } = new();
+        public SteamSendQueue Outgoing { get; } = new();
     }
 }

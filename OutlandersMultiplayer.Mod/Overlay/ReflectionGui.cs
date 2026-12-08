@@ -4,11 +4,15 @@ using System.Reflection;
 
 namespace OutlandersMultiplayer.Mod.Overlay;
 
-internal readonly record struct GuiRect(float X, float Y, float W, float H);
+internal readonly record struct GuiRect(float X, float Y, float W, float H)
+{
+    internal bool Contains(float x, float y) => x >= X && x < X + W && y >= Y && y < Y + H;
+}
 internal readonly record struct GuiTint(float R, float G, float B, float A = 1);
 
 internal sealed class ReflectionGui
 {
+    private const string CodeControlName = "OutlandersMultiplayer.JoinCode";
     private readonly Type _gui = Resolve("UnityEngine.GUI");
     private readonly Type _style = Resolve("UnityEngine.GUIStyle");
     private readonly Type _event = Resolve("UnityEngine.Event");
@@ -20,10 +24,12 @@ internal sealed class ReflectionGui
     private MethodInfo? _box;
     private MethodInfo? _button;
     private MethodInfo? _label;
+    private MethodInfo? _textField;
+    private MethodInfo? _setNextControlName;
+    private MethodInfo? _getFocusedControlName;
     private object? _emptyContent;
     private object? _emptyStyle;
     private object? _boxStyle;
-    private bool _textFocused;
 
     public int Width => (int)Get(_screen, null, "width")!;
     public string Clipboard
@@ -38,6 +44,9 @@ internal sealed class ReflectionGui
         _box = _gui.GetMethod("Box", new[] { _rect, _content, _style })!;
         _button = _gui.GetMethod("Button", new[] { _rect, _content, _style })!;
         _label = _gui.GetMethod("Label", new[] { _rect, typeof(string), _style })!;
+        _textField = _gui.GetMethod("TextField", new[] { _rect, typeof(string), typeof(int), _style })!;
+        _setNextControlName = _gui.GetMethod("SetNextControlName", new[] { typeof(string) })!;
+        _getFocusedControlName = _gui.GetMethod("GetNameOfFocusedControl", Type.EmptyTypes)!;
         _emptyStyle = Get(_style, null, "none");
         _boxStyle = Activator.CreateInstance(_style)!;
         var textureType = Resolve("UnityEngine.Texture2D");
@@ -78,79 +87,48 @@ internal sealed class ReflectionGui
         }
     }
 
+    public object Content(string text) => Activator.CreateInstance(_content, text)!;
+
     public bool Button(GuiRect rect) =>
         (bool)_button!.Invoke(null, new[] { Rect(rect), _emptyContent, _emptyStyle })!;
 
     public void Label(GuiRect rect, string text, object style) =>
         _label!.Invoke(null, new[] { Rect(rect), text, style });
 
-    public string EditCode(GuiRect rect, string text, object style, object hint)
+    public string EditCode(GuiRect rect, string text, object style, object hint, Func<string, string> pasteCode)
     {
         var current = Get(_event, null, "current");
-        if (current != null)
+        if (current != null && CodeFocused)
         {
             var type = Get(_event, current, "type")?.ToString();
-            if (type == "MouseDown")
-            {
-                _textFocused = IsHovered(rect);
-                _replaceCode = false;
-            }
+            if (type == "MouseDown" && !IsHovered(rect)) ClearFocus();
             var paste = Get(_event, current, "commandName") as string == "Paste";
-            if (_textFocused && paste && (type is "ValidateCommand" or "ExecuteCommand"))
+            if (paste && (type is "ValidateCommand" or "ExecuteCommand"))
             {
-                if (type == "ExecuteCommand")
-                {
-                    text = Clipboard.Trim();
-                    _replaceCode = false;
-                }
+                if (type == "ExecuteCommand") text = pasteCode(text);
                 Use(current);
             }
-            else if (_textFocused && type == "KeyDown")
+            else if (type == "KeyDown" && Get(_event, current, "keyCode")?.ToString() == "V" &&
+                Get(_event, current, "control") is true)
             {
-                var key = Get(_event, current, "keyCode")?.ToString();
-                var control = Get(_event, current, "control") is true;
-                if (key == "V" && control)
-                {
-                    text = Clipboard.Trim();
-                    _replaceCode = false;
-                    Use(current);
-                }
-                else if (key == "A" && control)
-                {
-                    _replaceCode = true;
-                    Use(current);
-                }
-                else if (key == "Backspace" || key == "Delete")
-                {
-                    text = _replaceCode || key == "Delete" || text.Length == 0 ? string.Empty : text[..^1];
-                    _replaceCode = false;
-                    Use(current);
-                }
-                else if (Get(_event, current, "character") is char character
-                    && (char.IsLetterOrDigit(character) || character == '-'))
-                {
-                    if (_replaceCode) text = string.Empty;
-                    text += character;
-                    _replaceCode = false;
-                    Use(current);
-                }
+                text = pasteCode(text);
+                Use(current);
             }
         }
 
-        if (text.Length > 64) text = text[..64];
-        var marker = _textFocused && DateTime.UtcNow.Millisecond < 500 ? "|" : string.Empty;
-        Label(new GuiRect(rect.X + 8, rect.Y, rect.W - 16, rect.H),
-            text.Length > 0 || _textFocused ? text + marker : "Paste or type a code",
-            text.Length > 0 || _textFocused ? style : hint);
+        var inset = new GuiRect(rect.X + 8, rect.Y, rect.W - 16, rect.H);
+        _setNextControlName!.Invoke(null, new object[] { CodeControlName });
+        text = (string)_textField!.Invoke(null, new[] { Rect(inset), text, (object)64, style })!;
+        if (text.Length == 0 && !CodeFocused)
+            Label(inset, "Paste or type a code", hint);
         return text;
     }
 
-    private bool _replaceCode;
+    private bool CodeFocused => (string?)_getFocusedControlName!.Invoke(null, null) == CodeControlName;
 
     public void ClearFocus()
     {
-        _textFocused = false;
-        _replaceCode = false;
+        if (CodeFocused) Set(_utility, null, "keyboardControl", 0);
     }
 
     private object? SkinStyle(string name)
@@ -174,7 +152,7 @@ internal sealed class ReflectionGui
         var current = Get(_event, null, "current");
         if (current == null || Get(_event, current, "type")?.ToString() != "KeyDown"
             || Get(_event, current, "keyCode")?.ToString() != key
-            || (requireTextFocus && !_textFocused))
+            || (requireTextFocus && !CodeFocused))
         {
             return false;
         }
